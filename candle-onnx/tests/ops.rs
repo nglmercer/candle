@@ -7346,3 +7346,134 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+fn unary_or_binary_graph(op: &str, inputs: &[&str], attrs: Vec<AttributeProto>) -> ModelProto {
+    let vi = |n: &str| ValueInfoProto {
+        name: n.to_string(),
+        doc_string: "".to_string(),
+        r#type: None,
+    };
+    create_model_proto_with_graph(Some(GraphProto {
+        node: vec![NodeProto {
+            op_type: op.to_string(),
+            domain: "".to_string(),
+            attribute: attrs,
+            input: inputs.iter().map(|s| s.to_string()).collect(),
+            output: vec![OUTPUT_Z.to_string()],
+            name: "".to_string(),
+            doc_string: "".to_string(),
+        }],
+        name: "".to_string(),
+        initializer: vec![],
+        input: inputs.iter().map(|n| vi(n)).collect(),
+        output: vec![vi(OUTPUT_Z)],
+        value_info: vec![],
+        doc_string: "".to_string(),
+        sparse_initializer: vec![],
+        quantization_annotation: vec![],
+    }))
+}
+
+fn attr_int(name: &str, i: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        ref_attr_name: "".to_string(),
+        i,
+        doc_string: "".to_string(),
+        r#type: AttributeType::Int as i32,
+        f: 0.0,
+        s: vec![],
+        t: None,
+        g: None,
+        sparse_tensor: None,
+        tp: None,
+        floats: vec![],
+        ints: vec![],
+        strings: vec![],
+        tensors: vec![],
+        graphs: vec![],
+        sparse_tensors: vec![],
+        type_protos: vec![],
+    }
+}
+
+#[test]
+fn test_reciprocal_operation() -> Result<()> {
+    let graph = unary_or_binary_graph("Reciprocal", &[INPUT_X], vec![]);
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, -4.0, 0.5], &[2, 2], &Device::Cpu)?;
+    let eval = simple_eval(&graph, HashMap::from([(INPUT_X.to_string(), x)]))?;
+    assert_eq!(
+        eval[OUTPUT_Z].to_vec2::<f32>()?,
+        vec![vec![1.0, 0.5], vec![-0.25, 2.0]]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_softplus_operation() -> Result<()> {
+    let graph = unary_or_binary_graph("Softplus", &[INPUT_X], vec![]);
+    // 1000 would overflow a naive ln(1 + exp(x)); -1000 must underflow to 0, not NaN.
+    let x = Tensor::from_vec(vec![0.0f32, 1.0, 1000.0, -1000.0], &[4], &Device::Cpu)?;
+    let eval = simple_eval(&graph, HashMap::from([(INPUT_X.to_string(), x)]))?;
+    let out = eval[OUTPUT_Z].to_vec1::<f32>()?;
+    let expect = [std::f32::consts::LN_2, 1.313_261_7, 1000.0, 0.0];
+    for (a, b) in out.iter().zip(expect) {
+        assert!((a - b).abs() < 1e-5, "{out:?} vs {expect:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_layer_normalization_operation() -> Result<()> {
+    let (batch, ch, len) = (2usize, 3usize, 4usize);
+    let data: Vec<f32> = (0..batch * ch * len)
+        .map(|i| ((i * 7 + 3) % 11) as f32 - 4.0)
+        .collect();
+    let scale: Vec<f32> = (0..len).map(|i| 0.5 + i as f32).collect();
+    let bias: Vec<f32> = (0..len).map(|i| i as f32 * 0.1).collect();
+    let eps = 1e-5f64;
+    // Default axis (-1) normalizes the last dim only.
+    let graph = unary_or_binary_graph("LayerNormalization", &[INPUT_X, INPUT_Y, INPUT_A], vec![]);
+    let x = Tensor::from_vec(data.clone(), &[batch, ch, len], &Device::Cpu)?;
+    let inputs = HashMap::from([
+        (INPUT_X.to_string(), x),
+        (INPUT_Y.to_string(), Tensor::from_vec(scale.clone(), &[len], &Device::Cpu)?),
+        (INPUT_A.to_string(), Tensor::from_vec(bias.clone(), &[len], &Device::Cpu)?),
+    ]);
+    let got = simple_eval(&graph, inputs)?[OUTPUT_Z]
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    for (row, chunk) in data.chunks(len).enumerate() {
+        let mean = chunk.iter().map(|&v| v as f64).sum::<f64>() / len as f64;
+        let var = chunk.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / len as f64;
+        for i in 0..len {
+            let want = (chunk[i] as f64 - mean) / (var + eps).sqrt() * scale[i] as f64
+                + bias[i] as f64;
+            let have = got[row * len + i] as f64;
+            assert!((want - have).abs() < 1e-4, "row {row} idx {i}: {want} vs {have}");
+        }
+    }
+    // axis=1 normalizes over (ch, len) jointly and works without a bias input.
+    let graph = unary_or_binary_graph(
+        "LayerNormalization",
+        &[INPUT_X, INPUT_Y],
+        vec![attr_int("axis", 1)],
+    );
+    let x = Tensor::from_vec(data.clone(), &[batch, ch, len], &Device::Cpu)?;
+    let ones = Tensor::ones(&[ch, len], DType::F32, &Device::Cpu)?;
+    let inputs = HashMap::from([(INPUT_X.to_string(), x), (INPUT_Y.to_string(), ones)]);
+    let got = simple_eval(&graph, inputs)?[OUTPUT_Z]
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    for (b, chunk) in data.chunks(ch * len).enumerate() {
+        let n = (ch * len) as f64;
+        let mean = chunk.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let var = chunk.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+        for i in 0..ch * len {
+            let want = (chunk[i] as f64 - mean) / (var + eps).sqrt();
+            let have = got[b * ch * len + i] as f64;
+            assert!((want - have).abs() < 1e-4, "batch {b} idx {i}: {want} vs {have}");
+        }
+    }
+    Ok(())
+}

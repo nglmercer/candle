@@ -192,6 +192,11 @@ impl Tensor {
         };
         if groups == 1 {
             self.conv1d_single_group(kernel, &params)
+        } else if c_in_k == 1 && c_out == groups && stride == 1 {
+            // Depthwise convolution: one tiny filter per channel. Running it as
+            // `groups` independent convolutions (below) is orders of magnitude
+            // slower than a handful of whole-tensor operations.
+            self.conv1d_depthwise(kernel, padding, dilation)
         } else {
             let blocks = self.chunk(groups, 1)?;
             let kernel = kernel.chunk(groups, 0)?;
@@ -202,6 +207,35 @@ impl Tensor {
                 .collect::<Result<Vec<_>>>()?;
             Tensor::cat(&blocks, 1)
         }
+    }
+
+    /// Stride-1 depthwise convolution (`groups == c_in == c_out`), computed as a
+    /// sum over the `k` filter taps of `shifted_input * per_channel_weight`.
+    fn conv1d_depthwise(&self, kernel: &Self, padding: usize, dilation: usize) -> Result<Self> {
+        let (c, _, k_size) = kernel.dims3()?;
+        let (_, _, l_in) = self.dims3()?;
+        let l_padded = l_in + 2 * padding;
+        let span = dilation * (k_size - 1) + 1;
+        if l_padded < span {
+            crate::bail!("depthwise conv1d: input length {l_padded} is shorter than the dilated kernel {span}")
+        }
+        let l_out = l_padded - span + 1;
+        let x = if padding > 0 {
+            self.pad_with_zeros(2, padding, padding)?
+        } else {
+            self.clone()
+        };
+        let mut acc: Option<Tensor> = None;
+        for j in 0..k_size {
+            let tap = x.narrow(2, j * dilation, l_out)?;
+            let w = kernel.narrow(2, j, 1)?.reshape((1, c, 1))?;
+            let term = tap.broadcast_mul(&w)?;
+            acc = Some(match acc {
+                None => term,
+                Some(a) => (a + term)?,
+            });
+        }
+        acc.ok_or_else(|| Error::Msg("depthwise conv1d with an empty kernel".into()).bt())
     }
 
     fn conv_transpose1d_single_group(

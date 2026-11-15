@@ -11017,21 +11017,41 @@ impl BackendStorage for VulkanStorage {
                     })?;
                 } else {
                     // No native bf16 cooperative-matrix support (or unaligned
-                    // strides): widen to f32, run the f32 GEMM (f32
-                    // accumulation), and narrow the result back to bf16.
-                    // Widening through f16 instead would lose bf16's
-                    // exponent range (f16 saturates at 65504 and underflows
-                    // below ~6e-5) and accumulate the reduction in the
-                    // narrow f16 type. to_dtype materializes non-contiguous
-                    // layouts, so the widened tensors are contiguous at
-                    // offset 0.
-                    let lhs_f32 = self.to_dtype(lhs_l, DType::F32)?;
-                    let rhs_f32 = rhs_ref.to_dtype(rhs_l, DType::F32)?;
-                    let lhs_f32_l = crate::Layout::contiguous_with_offset(lhs_l.shape(), 0);
-                    let rhs_f32_l = crate::Layout::contiguous_with_offset(rhs_l.shape(), 0);
-                    let out_f32 = lhs_f32.matmul(&rhs_f32, bmnk, &lhs_f32_l, &rhs_f32_l)?;
-                    let out_f32_l = crate::Layout::contiguous_with_offset(&[bsz, m, n], 0);
-                    return out_f32.to_dtype(&out_f32_l, DType::BF16);
+                    // strides): tiled bf16 GEMM that decodes bf16 in-register and
+                    // accumulates in f32. This replaces widening both operands
+                    // (including the whole weight matrix) to f32 and back, which
+                    // costs several times the memory traffic plus a weight-sized
+                    // scratch allocation per call.
+                    // Single-row activations against transposed weights (decode
+                    // linears): coalesced GEMV instead of the tiled GEMM.
+                    let use_gemv = m == 1 && rhs_transposed;
+                    let (src, kname) = if use_gemv {
+                        (
+                            candle_vulkan_kernels::Source::GemvBf16,
+                            candle_vulkan_kernels::KernelName::GemvBf16,
+                        )
+                    } else {
+                        (
+                            candle_vulkan_kernels::Source::GemmBf16,
+                            candle_vulkan_kernels::KernelName::GemmBf16,
+                        )
+                    };
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_gemm_slang::<half::bf16>(
+                            cbb,
+                            &kernels,
+                            src,
+                            kname,
+                            &input,
+                            &rhs_buf,
+                            &out_buf,
+                            &params,
+                            bsz,
+                            m,
+                            n,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
                 }
             }
             _ => {

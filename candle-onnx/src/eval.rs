@@ -3,7 +3,6 @@ use crate::onnx::tensor_proto::DataType;
 use crate::onnx::{self, GraphProto};
 use candle::Module;
 use candle::{bail, DType, Device, IndexOp, Result, Tensor};
-use candle_nn::activation::PReLU;
 use std::collections::{HashMap, HashSet};
 
 pub type Value = Tensor;
@@ -236,6 +235,173 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
 // graph so as to make multiple evaluations more efficient.
 // An example upside of this would be to remove intermediary values when they are not needed
 // anymore.
+/// `index_select` for sources of any rank. Accelerator backends gather from 2-D
+/// tensors only, so the selected axis is moved first and the rest flattened.
+fn index_select_any(xs: &Tensor, ids: &Tensor, axis: usize) -> Result<Tensor> {
+    if xs.device().is_cpu() || xs.rank() == 2 && axis == 0 {
+        return xs.index_select(ids, axis);
+    }
+    let dims = xs.dims().to_vec();
+    let rank = dims.len();
+    let mut perm: Vec<usize> = (0..rank).collect();
+    perm.remove(axis);
+    perm.insert(0, axis);
+    let rest: usize = dims
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != axis)
+        .map(|(_, d)| *d)
+        .product();
+    let flat = xs.permute(perm.clone())?.contiguous()?.reshape((dims[axis], rest))?;
+    let sel = flat.index_select(ids, 0)?;
+    let mut shape = vec![ids.elem_count()];
+    shape.extend(dims.iter().enumerate().filter(|(i, _)| *i != axis).map(|(_, d)| *d));
+    let sel = sel.reshape(shape)?;
+    let mut inv = vec![0usize; rank];
+    for (new_pos, &old) in perm.iter().enumerate() {
+        inv[old] = new_pos;
+    }
+    sel.permute(inv)?.contiguous()
+}
+
+/// Mixed-device evaluation. When the graph inputs/weights live on an
+/// accelerator, floating point tensors stay there while integer/boolean tensors
+/// (shapes, axes, masks, indices) stay on the CPU, because the interpreter reads
+/// them on the host and accelerators do not implement integer kernels for them.
+/// Indices are copied to the accelerator only for the ops that consume them as
+/// tensor data.
+fn is_float_dtype(d: DType) -> bool {
+    matches!(d, DType::F32 | DType::F16 | DType::BF16 | DType::F64)
+}
+
+fn int_input_is_device_data(op: &str, idx: usize) -> bool {
+    matches!(
+        (op, idx),
+        ("GatherElements", 1) | ("ScatterND", _) | ("OneHot", _)
+    )
+}
+
+fn accelerator_of(values: &HashMap<String, Value>) -> Option<Device> {
+    values
+        .values()
+        .find(|t| is_float_dtype(t.dtype()) && !t.device().is_cpu())
+        .map(|t| t.device().clone())
+}
+
+/// Move the inputs of `node` where the op wants them. Temporary moves of
+/// integer data are undone by [`restore_inputs`].
+fn place_inputs(
+    node: &onnx::NodeProto,
+    values: &mut HashMap<String, Value>,
+    dev: &Device,
+) -> Result<Vec<(String, Value)>> {
+    let cast_to_int = node.op_type == "Cast"
+        && get_attr_opt::<i64>(node, "to")?.is_some_and(|&to| {
+            matches!(DataType::try_from(to as i32), Ok(dt) if dtype(dt).is_some_and(|d| !is_float_dtype(d)))
+                || matches!(DataType::try_from(to as i32), Ok(DataType::Int32))
+        });
+    // `Where` over integer data (shape arithmetic) stays on the host with its
+    // predicate; over floats the predicate must sit next to the data.
+    let where_on_device = node.op_type == "Where"
+        && node
+            .input
+            .get(1)
+            .and_then(|n| values.get(n))
+            .is_some_and(|t| is_float_dtype(t.dtype()));
+    let mut restore = Vec::new();
+    for (i, name) in node.input.iter().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        let Some(t) = values.get(name) else { continue };
+        let float = is_float_dtype(t.dtype());
+        let want_dev = if float {
+            !cast_to_int
+        } else {
+            int_input_is_device_data(&node.op_type, i) || (where_on_device && i == 0)
+        };
+        let target = if want_dev { dev.clone() } else { Device::Cpu };
+        if t.device().same_device(&target) {
+            continue;
+        }
+        let original = t.clone();
+        let moved = if want_dev && !float {
+            // Accelerators index with u32.
+            let t32 = if t.dtype() == DType::I64 { t.to_dtype(DType::U32)? } else { t.clone() };
+            t32.to_device(&target)?
+        } else {
+            t.to_device(&target)?
+        };
+        values.insert(name.clone(), moved);
+        if !float || cast_to_int {
+            restore.push((name.clone(), original));
+        }
+    }
+    Ok(restore)
+}
+
+fn restore_inputs(values: &mut HashMap<String, Value>, restore: Vec<(String, Value)>) {
+    for (name, original) in restore {
+        values.insert(name, original);
+    }
+}
+
+fn place_outputs(
+    node: &onnx::NodeProto,
+    values: &mut HashMap<String, Value>,
+    dev: &Device,
+) -> Result<()> {
+    for name in &node.output {
+        let Some(t) = values.get(name) else { continue };
+        let target = if is_float_dtype(t.dtype()) { dev.clone() } else { Device::Cpu };
+        if !t.device().same_device(&target) {
+            let moved = t.to_device(&target)?;
+            values.insert(name.clone(), moved);
+        }
+    }
+    Ok(())
+}
+
+/// Per-op wall-time profiling, enabled with `CANDLE_ONNX_PROFILE=1`.
+/// Times are host wall clock, so they are only meaningful for synchronous
+/// (CPU) devices or after an explicit device sync.
+fn profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CANDLE_ONNX_PROFILE").is_some_and(|v| v != "0"))
+}
+
+fn trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CANDLE_ONNX_TRACE").is_some_and(|v| v != "0"))
+}
+
+thread_local! {
+    static PROFILE: std::cell::RefCell<HashMap<String, (std::time::Duration, usize)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn profile_record(op: &str, elapsed: std::time::Duration) {
+    PROFILE.with(|p| {
+        let mut p = p.borrow_mut();
+        let e = p.entry(op.to_string()).or_default();
+        e.0 += elapsed;
+        e.1 += 1;
+    })
+}
+
+/// Return and clear the per-op profile accumulated on this thread, slowest
+/// first, as `(op_type, total, node_count)`.
+pub fn take_profile() -> Vec<(String, std::time::Duration, usize)> {
+    let mut v: Vec<_> = PROFILE.with(|p| {
+        p.borrow_mut()
+            .drain()
+            .map(|(k, (d, n))| (k, d, n))
+            .collect()
+    });
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}
+
 pub fn simple_eval(
     model: &onnx::ModelProto,
     mut inputs: HashMap<String, Value>,
@@ -247,13 +413,56 @@ pub fn simple_eval(
     simple_eval_(graph, &mut inputs)
 }
 
+/// Decode the graph initializers (weights) once so repeated evaluations of
+/// the same model can reuse them with [`simple_eval_with_initializers`].
+/// `simple_eval` decodes every initializer on each call, which dominates the
+/// cost of iterative pipelines (e.g. diffusion/flow-matching loops).
+pub fn decode_initializers(model: &onnx::ModelProto) -> Result<HashMap<String, Value>> {
+    let graph = match &model.graph {
+        None => bail!("no graph defined in proto"),
+        Some(graph) => graph,
+    };
+    let mut out = HashMap::with_capacity(graph.initializer.len());
+    for t in graph.initializer.iter() {
+        out.insert(t.name.to_string(), get_tensor(t, t.name.as_str())?);
+    }
+    Ok(out)
+}
+
+/// Like [`simple_eval`] but reuses initializers from [`decode_initializers`].
+/// Tensors are reference counted, so cloning them per call is cheap.
+pub fn simple_eval_with_initializers(
+    model: &onnx::ModelProto,
+    initializers: &HashMap<String, Value>,
+    mut inputs: HashMap<String, Value>,
+) -> Result<HashMap<String, Value>> {
+    let graph = match &model.graph {
+        None => bail!("no graph defined in proto"),
+        Some(graph) => graph,
+    };
+    for (name, tensor) in initializers {
+        inputs.insert(name.clone(), tensor.clone());
+    }
+    simple_eval_impl(graph, &mut inputs, false)
+}
+
 fn simple_eval_(
     graph: &onnx::GraphProto,
     values: &mut HashMap<String, Value>,
 ) -> Result<HashMap<String, Value>> {
-    for t in graph.initializer.iter() {
-        let tensor = get_tensor(t, t.name.as_str())?;
-        values.insert(t.name.to_string(), tensor);
+    simple_eval_impl(graph, values, true)
+}
+
+fn simple_eval_impl(
+    graph: &onnx::GraphProto,
+    values: &mut HashMap<String, Value>,
+    decode_initializers: bool,
+) -> Result<HashMap<String, Value>> {
+    if decode_initializers {
+        for t in graph.initializer.iter() {
+            let tensor = get_tensor(t, t.name.as_str())?;
+            values.insert(t.name.to_string(), tensor);
+        }
     }
     for input in graph.input.iter() {
         let input_type = match &input.r#type {
@@ -319,8 +528,13 @@ fn simple_eval_(
             )
         }
     }
+    let accelerator = accelerator_of(values);
     // The nodes are topologically sorted so we can just process them in order.
     for node in graph.node.iter() {
+        let restore = match &accelerator {
+            Some(dev) => place_inputs(node, values, dev)?,
+            None => Vec::new(),
+        };
         let get = |input_name: &str| match values.get(input_name) {
             Some(value) => Ok(value),
             None => bail!("cannot find {input_name} for op '{}'", node.name),
@@ -332,6 +546,18 @@ fn simple_eval_(
                 .map(|s| get(s))
         };
 
+        if trace_enabled() {
+            let ins: Vec<String> = node
+                .input
+                .iter()
+                .map(|n| match values.get(n) {
+                    Some(t) => format!("{}:{:?}:{:?}:{}", n, t.dtype(), t.dims(), if t.device().is_cpu() { "cpu" } else { "dev" }),
+                    None => format!("{n}:-"),
+                })
+                .collect();
+            eprintln!("[onnx] {} {} <- {}", node.op_type, node.name, ins.join(", "));
+        }
+        let prof_start = profile_enabled().then(std::time::Instant::now);
         // TODO: Validate node.input for each operator.
         match node.op_type.as_str() {
             "Add" => {
@@ -363,13 +589,24 @@ fn simple_eval_(
                 let input1 = get(&node.input[1])?;
                 // HACK: current implementation of broadcast_pow cannot handle negative base,
                 // so we use powf where we can, which *does* correctly handle negative base.
-                if let Ok(exp) = to_scalar_flexible::<f64>(&input1.to_dtype(DType::F64)?) {
-                    let output = input0.powf(exp)?;
-                    values.insert(node.output[0].clone(), output);
+                // Integer bases (shape arithmetic) are computed in f64 and cast back.
+                let int_base = !input0.dtype().is_float();
+                let base = if int_base {
+                    input0.to_dtype(DType::F64)?
                 } else {
-                    let output = input0.broadcast_pow(input1)?;
-                    values.insert(node.output[0].clone(), output);
-                }
+                    input0.clone()
+                };
+                let output = if let Ok(exp) = to_scalar_flexible::<f64>(&input1.to_dtype(DType::F64)?) {
+                    base.powf(exp)?
+                } else {
+                    base.broadcast_pow(&input1.to_dtype(base.dtype())?)?
+                };
+                let output = if int_base {
+                    output.round()?.to_dtype(input0.dtype())?
+                } else {
+                    output
+                };
+                values.insert(node.output[0].clone(), output);
             }
             "Exp" => {
                 let xs = get(&node.input[0])?;
@@ -674,16 +911,25 @@ fn simple_eval_(
                 // In Pytorch or Numpy this can be done by indexing the xs tensor using the indices
                 // tensor directly, but candle does not support tensor indexing at the moment, so
                 // some workarounds must be done.
+                // Indices are host data; accelerators gather with u32 indices that
+                // live on the same device as the source.
+                let on_xs_device = |idx: &Tensor| -> Result<Tensor> {
+                    if xs.device().is_cpu() {
+                        Ok(idx.clone())
+                    } else {
+                        idx.to_dtype(DType::U32)?.to_device(xs.device())
+                    }
+                };
                 let xs = match indices.dims() {
                     [] => {
                         let index = indices.to_vec0::<i64>()? as usize;
                         xs.narrow(axis, index, 1)?.squeeze(axis)?
                     }
-                    [_] => xs.index_select(indices, axis)?,
+                    [_] => index_select_any(xs, &on_xs_device(indices)?, axis)?,
                     [first, _] => {
                         let mut v = Vec::with_capacity(*first);
                         for i in 0..*first {
-                            v.push(xs.index_select(&indices.get(i)?, axis)?)
+                            v.push(index_select_any(xs, &on_xs_device(&indices.get(i)?)?, axis)?)
                         }
                         Tensor::stack(&v, axis)?
                     }
@@ -749,7 +995,8 @@ fn simple_eval_(
                 for idx in start..=end {
                     dims.push(xs.dim(idx)? as i64)
                 }
-                let dims = Tensor::from_vec(dims, xs.rank(), xs.device())?;
+                // Shape values are host-side data, whichever device `xs` lives on.
+                let dims = Tensor::from_vec(dims, xs.rank(), &Device::Cpu)?;
                 values.insert(node.output[0].clone(), dims);
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Size
@@ -1067,6 +1314,64 @@ fn simple_eval_(
                 let output = input.gelu_erf()?;
                 values.insert(node.output[0].clone(), output);
             }
+            // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Reciprocal
+            "Reciprocal" => {
+                let input = get(&node.input[0])?;
+                values.insert(node.output[0].clone(), input.recip()?);
+            }
+            // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Softplus
+            // ln(1 + e^x) computed as relu(x) + ln(1 + e^-|x|) to avoid overflow.
+            "Softplus" => {
+                let input = get(&node.input[0])?;
+                let output = (input.relu()? + (input.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            // https://github.com/onnx/onnx/blob/main/docs/Operators.md#LayerNormalization
+            "LayerNormalization" => {
+                let xs = get(&node.input[0])?;
+                let scale = get(&node.input[1])?;
+                let bias = match node.input.get(2) {
+                    Some(name) if !name.is_empty() => Some(get(name)?),
+                    _ => None,
+                };
+                let axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(-1);
+                let eps = get_attr_opt::<f32>(node, "epsilon")?
+                    .copied()
+                    .unwrap_or(1e-5) as f64;
+                let rank = xs.rank();
+                let axis = if axis < 0 { axis + rank as i64 } else { axis };
+                if axis < 0 || axis as usize >= rank {
+                    bail!("LayerNormalization: axis {axis} out of range for rank {rank}")
+                }
+                let axis = axis as usize;
+                let dims = xs.dims().to_vec();
+                let lead: usize = dims[..axis].iter().product();
+                let norm: usize = dims[axis..].iter().product();
+                // Statistics are accumulated in f32 whatever the activation dtype.
+                let in_dtype = xs.dtype();
+                let flat = xs.to_dtype(DType::F32)?.reshape((lead, norm))?;
+                let mean = flat.mean_keepdim(1)?;
+                let centered = flat.broadcast_sub(&mean)?;
+                let var = centered.sqr()?.mean_keepdim(1)?;
+                let inv_std = (var + eps)?.sqrt()?.recip()?;
+                let normed = centered.broadcast_mul(&inv_std)?.reshape(dims.as_slice())?;
+                let mut out = normed.broadcast_mul(&scale.to_dtype(DType::F32)?)?;
+                if let Some(bias) = bias {
+                    out = out.broadcast_add(&bias.to_dtype(DType::F32)?)?;
+                }
+                values.insert(node.output[0].clone(), out.to_dtype(in_dtype)?);
+                let stat_shape: Vec<usize> = dims[..axis]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat(1).take(rank - axis))
+                    .collect();
+                if let Some(name) = node.output.get(1).filter(|n| !n.is_empty()) {
+                    values.insert(name.clone(), mean.reshape(stat_shape.as_slice())?);
+                }
+                if let Some(name) = node.output.get(2).filter(|n| !n.is_empty()) {
+                    values.insert(name.clone(), inv_std.reshape(stat_shape.as_slice())?);
+                }
+            }
             "Relu" => {
                 let input = get(&node.input[0])?;
                 let output = input.relu()?;
@@ -1077,7 +1382,10 @@ fn simple_eval_(
                 let input = get(&node.input[0])?;
                 let slope = get(&node.input[1])?;
 
-                let output = PReLU::new(slope.clone(), false).forward(input)?;
+                // The slope is unidirectionally (numpy-style) broadcastable to the input.
+                let pos = input.relu()?;
+                let neg = (input - &pos)?;
+                let output = (pos + neg.broadcast_mul(&slope.to_dtype(input.dtype())?)?)?;
                 values.insert(node.output[0].clone(), output);
             }
             "Ceil" => {
@@ -1191,12 +1499,12 @@ fn simple_eval_(
                 let mode = get_attr_opt(node, "mode")?.unwrap_or("constant");
                 let data = get(&node.input[0])?;
                 let pads = get(&node.input[1])?;
-                if node.input.len() > 2 {
-                    bail!(
-                        "unsupported number of inputs {} for Pad node {:?}, expected 2",
-                        node.input.len(),
-                        node.name
-                    );
+                let constant_value = match node.input.get(2) {
+                    Some(name) if !name.is_empty() => Some(get(name)?),
+                    _ => None,
+                };
+                if node.input.get(3).is_some_and(|n| !n.is_empty()) {
+                    bail!("Pad node {:?}: the 'axes' input is not supported", node.name);
                 }
                 if pads.rank() != 1 {
                     bail!("Pad expects 'pads' input to be 1D vector: {pads:?}");
@@ -1209,6 +1517,48 @@ fn simple_eval_(
                 let (pads_pre, pads_post) = pads.split_at(pads.len() / 2);
 
                 match mode {
+                    "constant" | "edge" => {
+                        let fill = match (mode, constant_value) {
+                            ("constant", Some(v)) => Some(v.to_dtype(data.dtype())?.reshape(())?),
+                            _ => None,
+                        };
+                        let mut out = data.clone();
+                        for i in 0..data.rank() {
+                            let (pre, post) = (pads_pre[i], pads_post[i]);
+                            if pre == 0 && post == 0 {
+                                continue;
+                            }
+                            // Negative pads crop.
+                            if pre < 0 || post < 0 {
+                                let start = (-pre).max(0) as usize;
+                                let end = out.dim(i)? - (-post).max(0) as usize;
+                                out = out.narrow(i, start, end - start)?;
+                            }
+                            let (left, right) = (pre.max(0) as usize, post.max(0) as usize);
+                            if left == 0 && right == 0 {
+                                continue;
+                            }
+                            out = if mode == "edge" {
+                                out.pad_with_same(i, left, right)?
+                            } else if let Some(v) = &fill {
+                                let mut parts = Vec::new();
+                                let mut shape = out.dims().to_vec();
+                                if left > 0 {
+                                    shape[i] = left;
+                                    parts.push(v.broadcast_as(shape.as_slice())?.contiguous()?);
+                                }
+                                parts.push(out.clone());
+                                if right > 0 {
+                                    shape[i] = right;
+                                    parts.push(v.broadcast_as(shape.as_slice())?.contiguous()?);
+                                }
+                                Tensor::cat(&parts, i)?
+                            } else {
+                                out.pad_with_zeros(i, left, right)?
+                            };
+                        }
+                        values.insert(node.output[0].clone(), out);
+                    }
                     "reflect" => {
                         let mut out = data.clone();
                         for (i, &dim) in data.dims().iter().enumerate().rev() {
@@ -1314,8 +1664,18 @@ fn simple_eval_(
                         e = e.clamp(-1, data_dim - 1);
                     }
 
-                    let indexes = Tensor::arange_step(s, e, p, data.device())?;
-                    out = out.contiguous()?.index_select(&indexes, axis)?
+                    if p == 1 {
+                        // A plain slice is a view: no gather needed.
+                        out = out.narrow(axis, s as usize, (e - s).max(0) as usize)?;
+                    } else {
+                        let indexes = Tensor::arange_step(s, e, p, &Device::Cpu)?;
+                        let indexes = if out.device().is_cpu() {
+                            indexes
+                        } else {
+                            indexes.to_dtype(DType::U32)?.to_device(out.device())?
+                        };
+                        out = index_select_any(&out.contiguous()?, &indexes, axis)?
+                    }
                 }
                 values.insert(node.output[0].clone(), out);
             }
@@ -1810,19 +2170,16 @@ fn simple_eval_(
                 let alpha = get_attr_opt::<f32>(node, "alpha")?.copied().unwrap_or(1.0);
                 let beta = get_attr_opt::<f32>(node, "beta")?.copied().unwrap_or(1.0);
 
-                let alpha = Tensor::full(alpha, a.shape(), &Device::Cpu)?;
-                let beta = Tensor::full(beta, c.shape(), &Device::Cpu)?;
-
                 let trans_a = get_attr_opt::<i64>(node, "transA")?.copied().unwrap_or(0);
                 let trans_b = get_attr_opt::<i64>(node, "transB")?.copied().unwrap_or(0);
 
                 let a = if trans_a == 0 { a.clone() } else { a.t()? };
                 let b = if trans_b == 0 { b.clone() } else { b.t()? };
+                // Scalar scaling keeps everything on the operands' device.
+                let a = if alpha == 1.0 { a } else { (a * alpha as f64)? };
+                let c = if beta == 1.0 { c.clone() } else { (c * beta as f64)? };
 
-                let output = a
-                    .broadcast_mul(&alpha)?
-                    .broadcast_matmul(&b)?
-                    .broadcast_add(&c.broadcast_mul(&beta)?)?;
+                let output = a.broadcast_matmul(&b)?.broadcast_add(&c)?;
                 values.insert(node.output[0].clone(), output);
             }
             "LSTM" => {
@@ -2565,6 +2922,19 @@ fn simple_eval_(
                 values.insert(node.output[0].clone(), output);
             }
             op_type => bail!("unsupported op_type {op_type} for op {node:?}"),
+        }
+        if let Some(dev) = &accelerator {
+            restore_inputs(values, restore);
+            place_outputs(node, values, dev)?;
+        }
+        if let Some(start) = prof_start {
+            if node.op_type == "Conv" {
+                let group = get_attr_opt::<i64>(node, "group")?.copied().unwrap_or(1);
+                let name = format!("Conv(group={})", if group == 1 { "1" } else { "N" });
+                profile_record(&name, start.elapsed());
+            } else {
+                profile_record(&node.op_type, start.elapsed());
+            }
         }
     }
     graph

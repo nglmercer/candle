@@ -1058,3 +1058,39 @@ fn conv_transpose1d_batched() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn conv1d_depthwise_matches_reference() -> Result<()> {
+    use candle_core::{DType, Device, Tensor};
+    let dev = Device::Cpu;
+    let (b, c, l, k) = (2usize, 6usize, 17usize, 5usize);
+    for (padding, dilation) in [(0usize, 1usize), (2, 1), (4, 2), (8, 4)] {
+        let x = Tensor::randn(0f32, 1f32, (b, c, l), &dev)?;
+        let w = Tensor::randn(0f32, 1f32, (c, 1, k), &dev)?;
+        let got = x.conv1d(&w, padding, 1, dilation, c)?;
+        let l_out = l + 2 * padding - dilation * (k - 1);
+        assert_eq!(got.dims(), &[b, c, l_out]);
+        let xv = x.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+        let wv = w.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+        let gv = got.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+        for bi in 0..b {
+            for ci in 0..c {
+                for t in 0..l_out {
+                    let mut acc = 0f64;
+                    for j in 0..k {
+                        let pos = t as isize + (j * dilation) as isize - padding as isize;
+                        if pos >= 0 && (pos as usize) < l {
+                            acc += xv[(bi * c + ci) * l + pos as usize] * wv[ci * k + j];
+                        }
+                    }
+                    let have = gv[(bi * c + ci) * l_out + t];
+                    assert!(
+                        (acc - have).abs() < 1e-4,
+                        "pad {padding} dil {dilation} b{bi} c{ci} t{t}: {acc} vs {have}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

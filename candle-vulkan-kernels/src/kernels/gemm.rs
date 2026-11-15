@@ -56,14 +56,18 @@ pub fn call_gemm_slang<T>(
         .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
     cbb.push_constants(entry.layout.clone(), 0, *params)
         .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    unsafe {
-        cbb.dispatch([
+    // The GEMV kernel owns one output column per workgroup (m == 1).
+    let grid = if matches!(name, KernelName::GemvBf16) {
+        [n as u32, 1, batch as u32]
+    } else {
+        [
             ((m + TILE - 1) / TILE) as u32,
             ((n + TILE - 1) / TILE) as u32,
             batch as u32,
-        ])
-    }
-    .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
+        ]
+    };
+    unsafe { cbb.dispatch(grid) }
+        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
     Ok(())
 }
 

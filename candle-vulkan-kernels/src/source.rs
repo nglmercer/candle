@@ -5,6 +5,8 @@ use crate::kernel::KernelName;
 const AFFINE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/affine.spv"));
 const GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv"));
 const GEMM_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv"));
+const GEMM_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_bf16.spv"));
+const GEMV_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_bf16.spv"));
 const GEMM_F64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f64.spv"));
 const GEMM_COOPMAT_F16_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_f16.spv"));
@@ -473,6 +475,8 @@ pub enum Source {
     Affine,
     Gemm,
     GemmF16,
+    GemmBf16,
+    GemvBf16,
     GemmF64,
     GemmCoopMatF16,
     GemmCoopMatBf16,
@@ -1228,6 +1232,8 @@ impl Source {
             // `gemm`: seven `uint64_t` fields.
             KernelName::GemmF32
             | KernelName::GemmF16
+            | KernelName::GemmBf16
+            | KernelName::GemvBf16
             | KernelName::GemmF64
             | KernelName::GemmCoopMatF16
             | KernelName::GemmCoopMatBf16
@@ -1268,6 +1274,8 @@ impl Source {
             Self::Affine => AFFINE_SPV,
             Self::Gemm => GEMM_SPV,
             Self::GemmF16 => GEMM_F16_SPV,
+            Self::GemmBf16 => GEMM_BF16_SPV,
+            Self::GemvBf16 => GEMV_BF16_SPV,
             Self::GemmF64 => GEMM_F64_SPV,
             Self::GemmCoopMatF16 => GEMM_COOPMAT_F16_SPV,
             Self::GemmCoopMatBf16 => GEMM_COOPMAT_BF16_SPV,
@@ -1598,6 +1606,8 @@ impl AsRef<str> for Source {
             Self::Affine => "affine",
             Self::Gemm => "gemm",
             Self::GemmF16 => "gemm_f16",
+            Self::GemmBf16 => "gemm_bf16",
+            Self::GemvBf16 => "gemv_bf16",
             Self::GemmF64 => "gemm_f64",
             Self::GemmCoopMatF16 => "gemm_coopmat_f16",
             Self::GemmCoopMatBf16 => "gemm_coopmat_bf16",

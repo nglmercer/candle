@@ -35,6 +35,8 @@ pub enum KernelName {
     Dp4aProbe,
     GemmF32,
     GemmF16,
+    GemmBf16,
+    GemvBf16,
     GemmF64,
     GemmCoopMatF16,
     GemmCoopMatBf16,
@@ -559,6 +561,8 @@ impl AsRef<str> for KernelName {
             Self::Dp4aProbe => "main",
             Self::GemmF32 => "main",
             Self::GemmF16 => "main",
+            Self::GemmBf16 => "main",
+            Self::GemvBf16 => "main",
             Self::GemmF64 => "main",
             Self::GemmCoopMatF16 => "main",
             Self::GemmCoopMatBf16 => "main",
@@ -1649,6 +1653,8 @@ fn descriptor_bindings(name: KernelName) -> u32 {
         // gemm: lhs/rhs/out (params are push constants).
         KernelName::GemmF32
         | KernelName::GemmF16
+        | KernelName::GemmBf16
+        | KernelName::GemvBf16
         | KernelName::GemmF64
         | KernelName::GemmCoopMatF16
         | KernelName::GemmCoopMatBf16 => 3,
