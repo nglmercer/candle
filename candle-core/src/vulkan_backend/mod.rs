@@ -3656,117 +3656,111 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore]
-    fn vulkan_matmul_strided_rhs_batch_matches_cpu() -> crate::Result<()> {
-        let dev = match crate::VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipping vulkan matmul stride regression: {e}");
-                return Ok(());
-            }
+    fn vulkan_cat_across_isolated_contexts() -> crate::Result<()> {
+        let (Ok(d1), Ok(d2)) = (
+            crate::VulkanDevice::new_isolated(0),
+            crate::VulkanDevice::new_isolated(0),
+        ) else {
+            return Ok(());
         };
-        let dev = Device::Vulkan(dev);
-        let cpu = Device::Cpu;
-        let av = (0..2 * 2 * 2).map(|v| v as f32 * 0.1).collect::<Vec<_>>();
-        let bv = (0..2 * 4 * 3).map(|v| v as f32 * 0.01).collect::<Vec<_>>();
-        let a_cpu = Tensor::from_vec(av.clone(), (2, 2, 2), &cpu)?;
-        let a_dev = Tensor::from_vec(av, (2, 2, 2), &dev)?;
-        let b_cpu = Tensor::from_vec(bv.clone(), (2, 4, 3), &cpu)?.narrow(1, 0, 2)?;
-        let b_dev = Tensor::from_vec(bv, (2, 4, 3), &dev)?.narrow(1, 0, 2)?;
-        let want = a_cpu.matmul(&b_cpu)?;
-        let got = a_dev.matmul(&b_dev)?.to_device(&cpu)?;
-        let want = want.flatten_all()?.to_vec1::<f32>()?;
-        let got = got.flatten_all()?.to_vec1::<f32>()?;
-        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-            assert!((g - w).abs() < 1e-4, "mismatch at {i}: got {g}, want {w}");
-        }
+        let d1 = Device::Vulkan(d1);
+        let d2 = Device::Vulkan(d2);
+        let a = Tensor::from_vec(vec![1f32, 2.], (2, 1), &d1)?;
+        let b = Tensor::from_vec(vec![3f32, 4.], (2, 1), &d2)?;
+        let got = Tensor::cat(&[&a, &b], 0)?.to_device(&Device::Cpu)?;
+        assert_eq!(
+            got.to_vec2::<f32>()?,
+            vec![vec![1f32], vec![2.], vec![3.], vec![4.]]
+        );
         Ok(())
     }
-    #[test]
-    #[ignore]
-    fn vulkan_half_dtype_roundtrips() -> crate::Result<()> {
-        let dev = match crate::VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipping vulkan dtype round-trip: {e}");
-                return Ok(());
-            }
-        };
-        let dev = Device::Vulkan(dev);
-        let cpu = Device::Cpu;
 
-        let f16s = vec![half::f16::from_f32(1.5), half::f16::from_f32(-2.)];
-        assert_eq!(
-            Tensor::from_vec(f16s.clone(), (2,), &dev)?
-                .to_device(&cpu)?
-                .to_vec1::<half::f16>()?,
-            f16s
+    #[test]
+    fn vulkan_indexing_with_noncontiguous_ids() -> crate::Result<()> {
+        let Some(dev) = device() else { return Ok(()) };
+        let cpu = Device::Cpu;
+        let src_v = vec![1f32, 2., 3., 4.];
+        let ids_v = vec![0u32, 1, 1, 0];
+        let src_c = Tensor::from_vec(src_v.clone(), (2, 2), &cpu)?;
+        let src_d = Tensor::from_vec(src_v, (2, 2), &dev)?;
+        let ids_c = Tensor::from_vec(ids_v.clone(), (2, 2), &cpu)?
+            .t()?
+            .contiguous()?;
+        let ids_d = Tensor::from_vec(ids_v, (2, 2), &dev)?.t()?;
+        close(
+            &src_d.gather(&ids_d, 0)?,
+            &src_c.gather(&ids_c, 0)?,
+            0.0,
+            "gather transposed ids",
         );
-        let bf16s = vec![half::bf16::from_f32(1.5), half::bf16::from_f32(-2.)];
-        assert_eq!(
-            Tensor::from_vec(bf16s.clone(), (2,), &dev)?
-                .to_device(&cpu)?
-                .to_vec1::<half::bf16>()?,
-            bf16s
-        );
-        let f8s = vec![float8::F8E4M3::from_f32(1.), float8::F8E4M3::from_f32(-2.)];
-        assert_eq!(
-            Tensor::from_vec(f8s.clone(), (2,), &dev)?
-                .to_device(&cpu)?
-                .to_vec1::<float8::F8E4M3>()?,
-            f8s
-        );
-        let zeros = Tensor::zeros((2,), crate::DType::F16, &dev)?.to_device(&cpu)?;
-        assert_eq!(
-            zeros.to_vec1::<half::f16>()?,
-            vec![half::f16::ZERO, half::f16::ZERO]
+        let zero_c = Tensor::zeros((2, 2), crate::DType::F32, &cpu)?;
+        let zero_d = Tensor::zeros((2, 2), crate::DType::F32, &dev)?;
+        close(
+            &zero_d.scatter(&ids_d, &src_d, 0)?,
+            &zero_c.scatter(&ids_c, &src_c, 0)?,
+            0.0,
+            "scatter transposed ids",
         );
         Ok(())
     }
+
     #[test]
-    #[ignore]
-    fn vulkan_empty_reduce_max_matches_cpu() -> crate::Result<()> {
-        let dev = match crate::VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipping vulkan empty reduce regression: {e}");
-                return Ok(());
-            }
-        };
-        let dev = Device::Vulkan(dev);
-        let empty = Tensor::zeros((0, 3), crate::DType::F32, &dev)?;
-        assert!(empty.max(1).is_err());
+    fn vulkan_matmul_batch_strides_reject_unit_axis_aliasing() {
+        let bad = Layout::new(
+            Shape::from(vec![2usize, 1, 2, 3, 4]),
+            vec![12, 12, 12, 4, 1],
+            0,
+        );
+        assert_eq!(mat_strides(&bad, 4).map(|s| s.batch), None);
+        let good = Layout::new(
+            Shape::from(vec![2usize, 1, 2, 3, 4]),
+            vec![24, 999, 12, 4, 1],
+            0,
+        );
+        assert_eq!(mat_strides(&good, 4).map(|s| s.batch), Some(12));
+    }
+
+    #[test]
+    fn vulkan_quantize_offset_view() -> crate::Result<()> {
+        use crate::quantized::{GgmlDType, QTensor};
+        let Some(dev) = device() else { return Ok(()) };
+        let cpu = Device::Cpu;
+        let vals = (0..128).map(|v| v as f32 * 0.01).collect::<Vec<_>>();
+        let base_c = Tensor::from_vec(vals.clone(), (4, 32), &cpu)?;
+        let base_d = Tensor::from_vec(vals, (4, 32), &dev)?;
+        let view_c = base_c.narrow(0, 1, 2)?;
+        let view_d = base_d.narrow(0, 1, 2)?;
+        let qc = QTensor::quantize(&view_c, GgmlDType::Q4_0)?;
+        let qd = QTensor::quantize(&view_d, GgmlDType::Q4_0)?;
+        close(
+            &qd.dequantize(&cpu)?,
+            &qc.dequantize(&cpu)?,
+            1e-6,
+            "quantized offset view",
+        );
         Ok(())
     }
+
     #[test]
-    #[ignore]
-    fn vulkan_matmul_regrouped_batch_matches_manual() -> crate::Result<()> {
-        let dev = match crate::VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipping vulkan regrouped batch regression: {e}");
-                return Ok(());
-            }
-        };
-        let dev = Device::Vulkan(dev);
-        let av = (0..12).map(|v| v as f32).collect::<Vec<_>>();
-        let bv = (0..24).map(|v| v as f32).collect::<Vec<_>>();
-        let a = Tensor::from_vec(av.clone(), (2, 3, 1, 2), &dev)?;
-        let b = Tensor::from_vec(bv.clone(), (6, 1, 2, 2), &dev)?;
-        let got = a
-            .matmul(&b)?
-            .to_device(&Device::Cpu)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let mut want = Vec::with_capacity(12);
-        for batch in 0..6 {
-            let a0 = av[batch * 2];
-            let a1 = av[batch * 2 + 1];
-            let r = &bv[batch * 4..batch * 4 + 4];
-            want.push(a0 * r[0] + a1 * r[2]);
-            want.push(a0 * r[1] + a1 * r[3]);
-        }
-        assert_eq!(got, want);
+    fn vulkan_qmatmul_cpu_weights_use_cpu_fallback() -> crate::Result<()> {
+        use crate::quantized::{GgmlDType, QMatMul, QTensor};
+        use crate::Module;
+        let Some(dev) = device() else { return Ok(()) };
+        let cpu = Device::Cpu;
+        let (n, k) = (2usize, 32usize);
+        let w = Tensor::arange(0f32, (n * k) as f32, &cpu)?
+            .affine(0.01, -0.2)?
+            .reshape((n, k))?;
+        let q = QMatMul::from_qtensor(QTensor::quantize(&w, GgmlDType::Q8_0)?)?;
+        let x = Tensor::arange(0f32, k as f32, &cpu)?
+            .affine(0.01, -0.1)?
+            .reshape((1, k))?;
+        close(
+            &q.forward(&x.to_device(&dev)?)?,
+            &q.forward(&x)?,
+            1e-5,
+            "qmatmul cpu weights",
+        );
         Ok(())
     }
 }

@@ -322,12 +322,15 @@ impl QStorage {
                     vulkan_note_fallback("dequantize", Some(&err));
                     use crate::backend::BackendDevice;
                     let data = storage.data()?;
-                    let cpu_q = QStorage::from_data(Cow::Owned(data), &Device::Cpu, storage.dtype())?;
+                    let cpu_q =
+                        QStorage::from_data(Cow::Owned(data), &Device::Cpu, storage.dtype())?;
                     let cpu = match cpu_q.dequantize(elem_count)? {
                         Storage::Cpu(cpu) => cpu,
                         _ => unreachable!("cpu quantized storage dequantizes to cpu"),
                     };
-                    Ok(Storage::Vulkan(storage.device().storage_from_cpu_storage(&cpu)?))
+                    Ok(Storage::Vulkan(
+                        storage.device().storage_from_cpu_storage(&cpu)?,
+                    ))
                 }
             },
         }
@@ -640,7 +643,10 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src.to_dtype(crate::DType::F32)?.force_contiguous()?.flatten_all()?;
+        let src = src
+            .to_dtype(crate::DType::F32)?
+            .force_contiguous()?
+            .flatten_all()?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
@@ -676,7 +682,10 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src.to_dtype(crate::DType::F32)?.force_contiguous()?.flatten_all()?;
+        let src = src
+            .to_dtype(crate::DType::F32)?
+            .force_contiguous()?
+            .flatten_all()?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
@@ -719,7 +728,10 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src.to_dtype(crate::DType::F32)?.force_contiguous()?.flatten_all()?;
+        let src = src
+            .to_dtype(crate::DType::F32)?
+            .force_contiguous()?
+            .flatten_all()?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
@@ -748,7 +760,10 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src.to_dtype(crate::DType::F32)?.force_contiguous()?.flatten_all()?;
+        let src = src
+            .to_dtype(crate::DType::F32)?
+            .force_contiguous()?
+            .flatten_all()?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
