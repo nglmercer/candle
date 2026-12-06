@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// kernel, upload) so that CPU fallback is never mistaken for GPU execution.
 #[cfg(feature = "vulkan")]
 fn note_vulkan_fallback(op: &str) {
-    crate::vulkan_backend::shaders::note_fallback(op, None)
+    crate::vulkan_backend::kernels::note_fallback(op, None)
 }
 #[cfg(not(feature = "vulkan"))]
 fn note_vulkan_fallback(_op: &str) {}
