@@ -159,6 +159,10 @@ impl Allocator {
                 return Err(Error::Msg(format!("vulkan map_memory failed: {e:?}")));
             }
         };
+        // Vulkan does not initialize allocated memory. Clear each backing
+        // block once before suballocating it so CPU round-trip fallbacks never
+        // read uninitialized bytes from freshly allocated output buffers.
+        unsafe { std::ptr::write_bytes(mapped, 0, bsize as usize) };
         let free = if bsize > size {
             vec![(size, bsize - size)]
         } else {
