@@ -95,6 +95,18 @@ impl Device {
     }
 }
 
+/// Flatten quantization input without copying a contiguous zero-offset tensor.
+/// Non-zero-offset contiguous views still need a compact copy because Vulkan
+/// quantization consumes storage from its start.
+fn flatten_quantize_input(src: &Tensor) -> Result<Tensor> {
+    let src = src.to_dtype(crate::DType::F32)?;
+    if src.layout().is_contiguous() && src.layout().start_offset() == 0 {
+        src.flatten_all()
+    } else {
+        src.force_contiguous()?.flatten_all()
+    }
+}
+
 /// Quantize `xs` on the CPU into `dst`'s block format and upload it.
 fn vulkan_quantize(dst: &mut crate::QVulkanStorage, xs: &[f32]) -> Result<()> {
     let mut cpu = dst.dtype().cpu_zeros(dst.elem_count());
@@ -643,10 +655,7 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src
-            .to_dtype(crate::DType::F32)?
-            .force_contiguous()?
-            .flatten_all()?;
+        let src = flatten_quantize_input(src)?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
@@ -682,10 +691,7 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src
-            .to_dtype(crate::DType::F32)?
-            .force_contiguous()?
-            .flatten_all()?;
+        let src = flatten_quantize_input(src)?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
@@ -728,10 +734,7 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src
-            .to_dtype(crate::DType::F32)?
-            .force_contiguous()?
-            .flatten_all()?;
+        let src = flatten_quantize_input(src)?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
@@ -760,10 +763,7 @@ impl QTensor {
         let shape = src.shape();
         let block_size = dtype.block_size();
         check_shape(shape, block_size)?;
-        let src = src
-            .to_dtype(crate::DType::F32)?
-            .force_contiguous()?
-            .flatten_all()?;
+        let src = flatten_quantize_input(src)?;
         let elem_count = shape.elem_count();
         if !elem_count.is_multiple_of(block_size) {
             crate::bail!(
