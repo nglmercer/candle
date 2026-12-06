@@ -3728,16 +3728,18 @@ mod tests {
         let vals = (0..128).map(|v| v as f32 * 0.01).collect::<Vec<_>>();
         let base_c = Tensor::from_vec(vals.clone(), (4, 32), &cpu)?;
         let base_d = Tensor::from_vec(vals, (4, 32), &dev)?;
-        let view_c = base_c.narrow(0, 1, 2)?;
-        let view_d = base_d.narrow(0, 1, 2)?;
-        let qc = QTensor::quantize(&view_c, GgmlDType::Q4_0)?;
-        let qd = QTensor::quantize(&view_d, GgmlDType::Q4_0)?;
-        close(
-            &qd.dequantize(&cpu)?,
-            &qc.dequantize(&cpu)?,
-            1e-6,
-            "quantized offset view",
-        );
+        for start in [0usize, 1] {
+            let view_c = base_c.narrow(0, start, 2)?;
+            let view_d = base_d.narrow(0, start, 2)?;
+            let qc = QTensor::quantize(&view_c, GgmlDType::Q4_0)?;
+            let qd = QTensor::quantize(&view_d, GgmlDType::Q4_0)?;
+            close(
+                &qd.dequantize(&cpu)?,
+                &qc.dequantize(&cpu)?,
+                1e-6,
+                "quantized offset view",
+            );
+        }
         Ok(())
     }
 

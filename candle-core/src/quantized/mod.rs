@@ -100,7 +100,16 @@ impl Device {
 /// quantization consumes storage from its start.
 fn flatten_quantize_input(src: &Tensor) -> Result<Tensor> {
     let src = src.to_dtype(crate::DType::F32)?;
-    if src.layout().is_contiguous() && src.layout().start_offset() == 0 {
+    let elem_count = src.shape().elem_count();
+    let uses_whole_storage = src.layout().is_contiguous() && src.layout().start_offset() == 0 && {
+        let storage = src.storage();
+        match &*storage {
+            crate::Storage::Cpu(crate::CpuStorage::F32(xs)) => xs.len() == elem_count,
+            crate::Storage::Vulkan(storage) => storage.numel == elem_count,
+            _ => false,
+        }
+    };
+    if uses_whole_storage {
         src.flatten_all()
     } else {
         src.force_contiguous()?.flatten_all()
