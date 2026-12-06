@@ -134,7 +134,7 @@ pub use dummy_metal_backend::{MetalDevice, MetalError, MetalStorage};
 pub use vulkan_backend::{QVulkanStorage, VulkanDevice, VulkanStorage};
 
 #[cfg(not(feature = "vulkan"))]
-pub use dummy_vulkan_backend::{VulkanDevice, VulkanStorage};
+pub use dummy_vulkan_backend::{QVulkanStorage, VulkanDevice, VulkanStorage};
 
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;
