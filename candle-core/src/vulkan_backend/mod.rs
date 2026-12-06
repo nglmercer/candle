@@ -2020,7 +2020,7 @@ impl VulkanStorage {
             return Err(Error::Msg("vulkan gather: bad dim or rank".into()));
         }
         let (ids_s, ids_off) = ids.ids_u32(ids_l)?;
-        let ids_layout = Layout::new(ids_l.shape().clone(), ids_l.stride().to_vec(), ids_off);
+        let ids_layout = Layout::contiguous_with_offset(ids_l.shape().clone(), ids_off);
         let n = ids_l.shape().elem_count();
         let mut src_strides = l.stride().to_vec();
         let dim_stride = src_strides[dim];
@@ -2066,7 +2066,7 @@ impl VulkanStorage {
             return Err(Error::Msg("vulkan scatter: bad dim or rank".into()));
         }
         let (ids_s, ids_off) = ids.ids_u32(ids_l)?;
-        let ids_layout = Layout::new(ids_l.shape().clone(), ids_l.stride().to_vec(), ids_off);
+        let ids_layout = Layout::contiguous_with_offset(ids_l.shape().clone(), ids_off);
         let ids_l = if ids_s.buffer == ids.buffer {
             ids_l
         } else {
