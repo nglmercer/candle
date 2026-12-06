@@ -316,7 +316,20 @@ impl QStorage {
             QStorage::Cpu(storage) => Ok(Storage::Cpu(storage.dequantize(elem_count)?)),
             QStorage::Metal(storage) => Ok(Storage::Metal(storage.dequantize(elem_count)?)),
             QStorage::Cuda(storage) => Ok(Storage::Cuda(storage.dequantize(elem_count)?)),
-            QStorage::Vulkan(storage) => Ok(Storage::Vulkan(storage.dequantize(elem_count)?)),
+            QStorage::Vulkan(storage) => match storage.dequantize(elem_count) {
+                Ok(out) => Ok(Storage::Vulkan(out)),
+                Err(err) => {
+                    vulkan_note_fallback("dequantize", Some(&err));
+                    use crate::backend::BackendDevice;
+                    let data = storage.data()?;
+                    let cpu_q = QStorage::from_data(Cow::Owned(data), &Device::Cpu, storage.dtype())?;
+                    let cpu = match cpu_q.dequantize(elem_count)? {
+                        Storage::Cpu(cpu) => cpu,
+                        _ => unreachable!("cpu quantized storage dequantizes to cpu"),
+                    };
+                    Ok(Storage::Vulkan(storage.device().storage_from_cpu_storage(&cpu)?))
+                }
+            },
         }
     }
 
