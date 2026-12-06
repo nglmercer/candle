@@ -1172,12 +1172,20 @@ fn mat_strides(l: &Layout, batch: usize) -> Option<MatStrides> {
         if bdims.iter().product::<usize>() != batch {
             return None;
         }
-        if bst.iter().all(|&s| s == 0) {
+        let effective: Vec<(usize, usize)> = bdims
+            .iter()
+            .zip(bst.iter())
+            .filter(|(&d, _)| d != 1)
+            .map(|(&d, &s)| (d, s))
+            .collect();
+        if effective.iter().all(|(_, s)| *s == 0) {
             0
         } else {
-            let inner = bst[bdims.len() - 1];
-            for i in 0..bdims.len() - 1 {
-                if bdims[i] > 1 && bst[i] != bdims[i + 1] * bst[i + 1] {
+            let inner = effective[effective.len() - 1].1;
+            for w in effective.windows(2) {
+                let (_, stride) = w[0];
+                let (next_dim, next_stride) = w[1];
+                if stride != next_dim * next_stride {
                     return None;
                 }
             }
