@@ -50,6 +50,8 @@ pub struct Limits {
     pub max_storage_range: u64,
     /// `maxComputeWorkGroupCount[0]`.
     pub max_groups_x: u32,
+    /// `maxComputeWorkGroupCount` for all dispatch dimensions.
+    pub max_groups: [u32; 3],
     /// Whether tensor memory is device-local as well as host-visible
     /// (unified memory: an iGPU or a software device).
     pub host_unified: bool,
@@ -670,6 +672,7 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         gemm_tx: if max_inv >= 256 { 16 } else { 8 },
         max_storage_range: lim.max_storage_buffer_range as u64,
         max_groups_x: lim.max_compute_work_group_count[0].max(1),
+        max_groups: lim.max_compute_work_group_count,
         host_unified,
         qgemv: qgemv.unwrap_or_else(|| {
             kernels::Qgemv::for_adapter(props.vendor_id, props.device_id, int_dot)

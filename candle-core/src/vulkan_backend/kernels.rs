@@ -992,6 +992,12 @@ impl VulkanDevice {
         if groups.contains(&0) {
             return Ok(());
         }
+        let max_groups = self.limits().max_groups;
+        if groups.iter().zip(max_groups).any(|(&got, max)| got > max) {
+            return Err(Error::Msg(format!(
+                "vulkan dispatch {groups:?} exceeds maxComputeWorkGroupCount {max_groups:?}"
+            )));
+        }
         let max_range = self.limits().max_storage_range;
         for b in bufs {
             if b.bytes > max_range {
