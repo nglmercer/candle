@@ -150,7 +150,7 @@ pub fn k_qgemv_mali_i8(hw_dot: bool) -> String {
     format!(
         r#"
 struct PC {{ N: i32, K: i32, qt: i32, qk: i32, bsz: i32, coff: i32, M: i32 }}
-var<push_constant> pc: PC;
+var<immediate> pc: PC;
 @group(0) @binding(0) var<storage, read> XQ: array<u32>;
 @group(0) @binding(1) var<storage, read> XS: array<f32>;
 @group(0) @binding(2) var<storage, read> XSUM: array<i32>;
