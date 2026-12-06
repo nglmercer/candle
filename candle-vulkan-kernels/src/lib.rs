@@ -15,6 +15,7 @@ pub use kernels::{
     call_fused_moe_gemm_slang, call_fused_q8_0_gemm_dp4a, call_fused_quant_gemm_slang,
     call_gather_idx_slang, call_gemm_coopmat_f32_out, call_gemm_slang, call_index_add_slang,
     call_kv_row_copy_slang, call_layer_norm_slang, call_pool2d_slang, call_post_rms_norm_add_slang,
+    call_gated_gemv_bf16, call_rope_kv_append_bf16, call_add_rms_norm_bf16, call_decode_attention_bf16, call_depthwise_conv1d_f32, call_kv_append_bf16, call_pad_constant_f32, call_rms_norm_bf16, call_silu_mul_bf16,
     call_quantize_lhs_i8, call_reduce_slang, call_rms_norm_slang, call_rope_slang,
     call_rotary_emb_int_slang, call_scatter_slang, call_sigmoid_slang, call_softmax_slang,
     call_test_fill_bf16_emulated, call_test_fill_bf16_native, call_test_fill_f16,
@@ -26,7 +27,7 @@ pub use kernels::{
 };
 pub use push_constants::{
     AffineParams, ArgsortParams, ConstFillBytesParams, ConstSetF64Params, ConstSetI64Params,
-    ConstSetParams, ConstSetU32Params, DecodeAttentionParams, KvRowCopyParams, NormParams,
+    ConstSetParams, ConstSetU32Params, DecodeAttentionBf16Params, GatedGemvParams, RopeKvAppendBf16Params, KvAppendBf16Params, SiluMulParams, DecodeAttentionParams, DepthwiseConv1dParams, PadConstantParams, KvRowCopyParams, NormParams,
     ToDtypeParams, UnaryParams, UpsampleParams,
 };
 pub use source::Source;

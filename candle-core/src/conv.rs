@@ -196,6 +196,10 @@ impl Tensor {
             // Depthwise convolution: one tiny filter per channel. Running it as
             // `groups` independent convolutions (below) is orders of magnitude
             // slower than a handful of whole-tensor operations.
+            #[cfg(feature = "vulkan")]
+            if let Some(out) = self.depthwise_conv1d_fused(kernel, padding, dilation)? {
+                return Ok(out);
+            }
             self.conv1d_depthwise(kernel, padding, dilation)
         } else {
             let blocks = self.chunk(groups, 1)?;

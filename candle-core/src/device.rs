@@ -333,6 +333,28 @@ impl Device {
         matches!(self, Self::Cpu)
     }
 
+    /// Waits until all work queued on this device has finished. A no-op on the
+    /// CPU. Used by profilers to attribute GPU time to individual operations.
+    /// Running count of GPU encodes recorded so far (0 on the CPU).
+    pub fn encode_count() -> u64 {
+        #[cfg(feature = "vulkan")]
+        {
+            crate::vulkan_backend::ENCODE_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            0
+        }
+    }
+
+    pub fn sync_pending(&self) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            return v.synchronize();
+        }
+        Ok(())
+    }
+
     pub fn is_cuda(&self) -> bool {
         matches!(self, Self::Cuda(_))
     }

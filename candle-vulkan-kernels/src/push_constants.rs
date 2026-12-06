@@ -492,3 +492,76 @@ pub struct FusedMoeGemmParams {
     /// Byte size of one expert (n, k) quantized slice.
     pub weight_expert_bytes: u64,
 }
+
+/// `depthwise_conv1d` shader: `Params { total, c, l_in, l_out, k, dilation, padding }` (u64 each).
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct DepthwiseConv1dParams {
+    pub total: u64,
+    pub c: u64,
+    pub l_in: u64,
+    pub l_out: u64,
+    pub k: u64,
+    pub dilation: u64,
+    pub padding: u64,
+}
+
+/// `pad_constant` shader: total, output dims (4), input dims (4), left pads (4), all u64.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct PadConstantParams {
+    pub total: u64,
+    pub out_dims: [u64; 4],
+    pub in_dims: [u64; 4],
+    pub left: [u64; 4],
+}
+
+/// `decode_attention_bf16` shader: `Params { heads, kv_len, head_dim (u64), scale, pad (f32), kv_stride (u64) }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct DecodeAttentionBf16Params {
+    pub heads: u64,
+    pub kv_len: u64,
+    pub head_dim: u64,
+    pub scale: f32,
+    pub pad: f32,
+    pub kv_stride: u64,
+}
+
+/// `silu_mul_bf16` shader: `Params { uint64_t n; uint64_t h; }` (n = rows * h).
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct SiluMulParams {
+    pub n: u64,
+    pub h: u64,
+}
+
+/// `gated_gemv_bf16` shader: `Params { uint64_t n; uint64_t k; }` (k = h, the input row is 2h).
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct GatedGemvParams {
+    pub n: u64,
+    pub k: u64,
+}
+
+/// `rope_kv_append_bf16` shader: `Params { heads, head_dim, pos, row, stride }` (u64 each).
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct RopeKvAppendBf16Params {
+    pub heads: u64,
+    pub head_dim: u64,
+    pub pos: u64,
+    pub row: u64,
+    pub stride: u64,
+    pub rotate: u64,
+}
+
+/// `kv_append_bf16` shader: `Params { uint64_t heads; head_dim; row; stride; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct KvAppendBf16Params {
+    pub heads: u64,
+    pub head_dim: u64,
+    pub row: u64,
+    pub stride: u64,
+}

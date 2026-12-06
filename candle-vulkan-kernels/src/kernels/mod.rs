@@ -24,6 +24,7 @@ pub mod layer_norm_slang;
 pub mod pool2d_slang;
 pub mod post_rms_norm_add_slang;
 pub mod reduce_slang;
+pub mod fused_ops_slang;
 pub mod rms_norm_slang;
 pub mod rope_slang;
 pub mod rotary_emb_int_slang;
@@ -78,6 +79,9 @@ pub use layer_norm_slang::call_layer_norm_slang;
 pub use pool2d_slang::call_pool2d_slang;
 pub use post_rms_norm_add_slang::call_post_rms_norm_add_slang;
 pub use reduce_slang::call_reduce_slang;
+pub use fused_ops_slang::{
+    call_gated_gemv_bf16, call_rope_kv_append_bf16, call_add_rms_norm_bf16, call_decode_attention_bf16, call_depthwise_conv1d_f32, call_kv_append_bf16, call_pad_constant_f32, call_rms_norm_bf16, call_silu_mul_bf16,
+};
 pub use rms_norm_slang::call_rms_norm_slang;
 pub use rope_slang::call_rope_slang;
 pub use rotary_emb_int_slang::call_rotary_emb_int_slang;

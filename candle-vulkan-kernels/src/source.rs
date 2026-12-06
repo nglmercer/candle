@@ -363,6 +363,15 @@ static DEQUANT_Q6K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequan
 static DEQUANT_Q8K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q8k.spv"));
 static RMS_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv"));
 static ADD_RMS_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm.spv"));
+static DEPTHWISE_CONV1D_F32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depthwise_conv1d.spv"));
+static PAD_CONSTANT_F32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pad_constant.spv"));
+static DECODE_ATTENTION_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/decode_attention_bf16.spv"));
+static RMS_NORM_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_bf16.spv"));
+static SILU_MUL_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/silu_mul_bf16.spv"));
+static KV_APPEND_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_append_bf16.spv"));
+static ADD_RMS_NORM_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm_bf16.spv"));
+static GATED_GEMV_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gated_gemv_bf16.spv"));
+static ROPE_KV_APPEND_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope_kv_append_bf16.spv"));
 static LAYER_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm.spv"));
 static SIGMOID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sigmoid.spv"));
 static SOFTMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax.spv"));
@@ -720,6 +729,15 @@ pub enum Source {
     RmsNorm,
     AddRmsNorm,
     PostRmsNormAdd,
+    DepthwiseConv1dF32,
+    PadConstantF32,
+    DecodeAttentionBf16,
+    RmsNormBf16,
+    SiluMulBf16,
+    KvAppendBf16,
+    AddRmsNormBf16,
+    GatedGemvBf16,
+    RopeKvAppendBf16,
     KvRowCopy,
     LayerNorm,
     Sigmoid,
@@ -948,6 +966,15 @@ impl Source {
             KernelName::ConstFillBytes => 16,
             // `rms_norm`/`layer_norm`: `uint64_t n_rows; uint64_t n; double eps;`
             KernelName::LayerNorm | KernelName::RmsNorm | KernelName::AddRmsNorm => 24,
+            KernelName::DepthwiseConv1dF32 => 56,
+            KernelName::PadConstantF32 => 104,
+            KernelName::DecodeAttentionBf16 => 40,
+            KernelName::RmsNormBf16 => 24,
+            KernelName::SiluMulBf16 => 16,
+            KernelName::KvAppendBf16 => 32,
+            KernelName::AddRmsNormBf16 => 24,
+            KernelName::GatedGemvBf16 => 16,
+            KernelName::RopeKvAppendBf16 => 48,
             // `post_rms_norm_add`: same `Params` layout as `rms_norm`.
             KernelName::PostRmsNormAdd => 24,
             // `kv_row_copy`: 4 x `uint64_t`.
@@ -1517,6 +1544,15 @@ impl Source {
             Self::DequantQ6K => DEQUANT_Q6K_SPV,
             Self::DequantQ8K => DEQUANT_Q8K_SPV,
             Self::RmsNorm => RMS_NORM_SPV,
+            Self::DepthwiseConv1dF32 => DEPTHWISE_CONV1D_F32_SPV,
+            Self::PadConstantF32 => PAD_CONSTANT_F32_SPV,
+            Self::DecodeAttentionBf16 => DECODE_ATTENTION_BF16_SPV,
+            Self::RmsNormBf16 => RMS_NORM_BF16_SPV,
+            Self::SiluMulBf16 => SILU_MUL_BF16_SPV,
+            Self::KvAppendBf16 => KV_APPEND_BF16_SPV,
+            Self::AddRmsNormBf16 => ADD_RMS_NORM_BF16_SPV,
+            Self::GatedGemvBf16 => GATED_GEMV_BF16_SPV,
+            Self::RopeKvAppendBf16 => ROPE_KV_APPEND_BF16_SPV,
             Self::AddRmsNorm => ADD_RMS_NORM_SPV,
             Self::PostRmsNormAdd => POST_RMS_NORM_ADD_SPV,
             Self::KvRowCopy => KV_ROW_COPY_SPV,
@@ -1850,6 +1886,15 @@ impl AsRef<str> for Source {
             Self::DequantQ6K => "dequant_q6k",
             Self::DequantQ8K => "dequant_q8k",
             Self::RmsNorm => "rms_norm",
+            Self::DepthwiseConv1dF32 => "depthwise_conv1d",
+            Self::PadConstantF32 => "pad_constant",
+            Self::DecodeAttentionBf16 => "decode_attention_bf16",
+            Self::RmsNormBf16 => "rms_norm_bf16",
+            Self::SiluMulBf16 => "silu_mul_bf16",
+            Self::KvAppendBf16 => "kv_append_bf16",
+            Self::AddRmsNormBf16 => "add_rms_norm_bf16",
+            Self::GatedGemvBf16 => "gated_gemv_bf16",
+            Self::RopeKvAppendBf16 => "rope_kv_append_bf16",
             Self::AddRmsNorm => "add_rms_norm",
             Self::PostRmsNormAdd => "post_rms_norm_add",
             Self::KvRowCopy => "kv_row_copy",

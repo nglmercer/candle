@@ -85,6 +85,7 @@ mod storage;
 pub mod streaming;
 mod strided_index;
 mod tensor;
+mod vulkan_fused;
 mod tensor_cat;
 pub mod test_utils;
 pub mod utils;

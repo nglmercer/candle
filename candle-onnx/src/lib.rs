@@ -7,7 +7,7 @@ pub mod onnx {
 
 pub mod eval;
 pub use eval::{
-    decode_initializers, dtype, simple_eval, simple_eval_with_initializers, take_profile,
+    decode_initializers, dtype, simple_eval, simple_eval_with_initializers, take_profile, take_dispatch_profile,
 };
 
 pub fn read_file<P: AsRef<std::path::Path>>(p: P) -> Result<onnx::ModelProto> {

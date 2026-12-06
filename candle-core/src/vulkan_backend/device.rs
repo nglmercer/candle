@@ -203,6 +203,10 @@ type Encode = Box<
         + Send,
 >;
 
+/// Total encodes (GPU dispatch-level operations) recorded on all Vulkan devices.
+/// Profilers read it before and after an operation to count its dispatches.
+pub static ENCODE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A submitted batch: the fence it signals, its fence-ring index, the number
 /// of encodes it recorded, and its slot generation (see `InFlight`).
 type SubmittedBatch = (Arc<Fence>, usize, usize, u64);
@@ -1276,6 +1280,7 @@ impl VulkanDevice {
             + Send
             + 'static,
     {
+        ENCODE_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let reached_cap = {
             let mut pending = self
                 .inner
@@ -1303,6 +1308,28 @@ impl VulkanDevice {
     /// buffer (and with it every buffer of the batch) is kept alive only
     /// until the wait returns, then released.
     pub fn synchronize(&self) -> Result<()> {
+        if std::env::var_os("CANDLE_VULKAN_SYNC_TRACE").is_some() {
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let mut frames: Vec<String> = Vec::new();
+            let mut pending: Option<String> = None;
+            for line in bt.lines() {
+                let t = line.trim();
+                if let Some(name) = t.split_once(": ").map(|(_, n)| n.to_string()) {
+                    if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        pending = Some(name);
+                        continue;
+                    }
+                }
+                if let (Some(name), Some(loc)) = (pending.take(), t.strip_prefix("at ")) {
+                    let file = loc.rsplit('/').next().unwrap_or(loc);
+                    if !loc.contains("/rustc/") && !name.starts_with("main") && !name.starts_with("__rust") && !name.contains("synchronize") && !name.starts_with("execute") && !name.starts_with("finish_batch") && !name.starts_with("submit_batch") && !name.starts_with("call_once") {
+                        frames.push(format!("{name}@{file}"));
+                    }
+                }
+            }
+            frames.truncate(3);
+            tracing::debug!("vulkan sync at {}", frames.join(" <- "));
+        }
         match self.submit_batch()? {
             Some((fence, ring_idx, n_encodes, generation)) => {
                 self.finish_batch(&fence, ring_idx, n_encodes, generation)

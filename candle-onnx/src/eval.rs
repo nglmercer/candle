@@ -321,6 +321,11 @@ fn place_inputs(
             int_input_is_device_data(&node.op_type, i) || (where_on_device && i == 0)
         };
         let target = if want_dev { dev.clone() } else { Device::Cpu };
+        // Scalar operands of arithmetic ops stay on the host: the op lowers them to one
+        // affine dispatch instead of a broadcast copy plus a binary dispatch.
+        if float && t.dims().is_empty() && scalar_arith_op(&node.op_type) {
+            continue;
+        }
         if t.device().same_device(&target) {
             continue;
         }
@@ -346,14 +351,74 @@ fn restore_inputs(values: &mut HashMap<String, Value>, restore: Vec<(String, Val
     }
 }
 
+/// Outputs stay on the accelerator when the op read accelerator data (masks from a
+/// float comparison, integer results of device math). Only host-only computations
+/// (shape arithmetic on `Shape` outputs and constants) produce host tensors. Moving a
+/// device mask to the host at every node forced a device-to-host copy and a queue
+/// flush per comparison.
+fn scalar_arith_op(op: &str) -> bool {
+    matches!(op, "Mul" | "Add" | "Sub" | "Div")
+}
+
+/// The value of a host-resident float scalar (0-dim, CPU), if `t` is one.
+fn host_scalar(t: &Tensor) -> Option<f64> {
+    if t.dims().is_empty() && t.device().is_cpu() && is_float_dtype(t.dtype()) {
+        t.to_dtype(DType::F64).ok()?.to_scalar::<f64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Bring a host scalar next to the other operand so a broadcast binary op can run.
+fn align_scalar(a: &Tensor, b: &Tensor) -> Result<(Tensor, Tensor)> {
+    if a.device().same_device(b.device()) {
+        return Ok((a.clone(), b.clone()));
+    }
+    if a.dims().is_empty() && a.device().is_cpu() {
+        return Ok((a.to_device(b.device())?, b.clone()));
+    }
+    if b.dims().is_empty() && b.device().is_cpu() {
+        return Ok((a.clone(), b.to_device(a.device())?));
+    }
+    Ok((a.clone(), b.clone()))
+}
+
+/// `x op s` / `s op x` for a host scalar `s`, as a single affine op where one exists.
+/// `None` means the caller must use the general broadcast path.
+fn scalar_binary(op: &str, a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
+    let (xs, s, scalar_left) = match (host_scalar(a), host_scalar(b)) {
+        (None, Some(s)) => (a, s, false),
+        (Some(s), None) => (b, s, true),
+        _ => return Ok(None),
+    };
+    Ok(Some(match (op, scalar_left) {
+        ("Mul", _) => xs.affine(s, 0.0)?,
+        ("Add", _) => xs.affine(1.0, s)?,
+        ("Sub", false) => xs.affine(1.0, -s)?,
+        ("Sub", true) => xs.affine(-1.0, s)?,
+        ("Div", false) => xs.affine(1.0 / s, 0.0)?,
+        _ => return Ok(None),
+    }))
+}
+
 fn place_outputs(
     node: &onnx::NodeProto,
     values: &mut HashMap<String, Value>,
     dev: &Device,
+    on_accelerator: bool,
 ) -> Result<()> {
     for name in &node.output {
         let Some(t) = values.get(name) else { continue };
-        let target = if is_float_dtype(t.dtype()) { dev.clone() } else { Device::Cpu };
+        // Masks (U8) from accelerator math stay on the device; integer results stay on
+        // the host, where the shape-consuming ops read them.
+        let host_scalar_const = node.op_type == "Constant" && t.dims().is_empty();
+        let target = if host_scalar_const {
+            Device::Cpu
+        } else if is_float_dtype(t.dtype()) || (on_accelerator && t.dtype() == DType::U8) {
+            dev.clone()
+        } else {
+            Device::Cpu
+        };
         if !t.device().same_device(&target) {
             let moved = t.to_device(&target)?;
             values.insert(name.clone(), moved);
@@ -370,6 +435,11 @@ fn profile_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("CANDLE_ONNX_PROFILE").is_some_and(|v| v != "0"))
 }
 
+fn profile_gpu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CANDLE_ONNX_PROFILE_GPU").is_some_and(|v| v != "0"))
+}
+
 fn trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("CANDLE_ONNX_TRACE").is_some_and(|v| v != "0"))
@@ -378,6 +448,21 @@ fn trace_enabled() -> bool {
 thread_local! {
     static PROFILE: std::cell::RefCell<HashMap<String, (std::time::Duration, usize)>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    static DISPATCHES: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn profile_record_encodes(op: &str, n: u64) {
+    DISPATCHES.with(|d| *d.borrow_mut().entry(op.to_string()).or_default() += n);
+}
+
+/// Dispatches (encodes) per op type accumulated while profiling, largest first.
+pub fn take_dispatch_profile() -> Vec<(String, u64)> {
+    let mut v: Vec<_> = DISPATCHES.with(|d| d.borrow_mut().drain().collect());
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
 }
 
 fn profile_record(op: &str, elapsed: std::time::Duration) {
@@ -531,6 +616,10 @@ fn simple_eval_impl(
     let accelerator = accelerator_of(values);
     // The nodes are topologically sorted so we can just process them in order.
     for node in graph.node.iter() {
+        let on_accelerator = node
+            .input
+            .iter()
+            .any(|n| values.get(n).is_some_and(|t| !t.device().is_cpu()));
         let restore = match &accelerator {
             Some(dev) => place_inputs(node, values, dev)?,
             None => Vec::new(),
@@ -558,30 +647,55 @@ fn simple_eval_impl(
             eprintln!("[onnx] {} {} <- {}", node.op_type, node.name, ins.join(", "));
         }
         let prof_start = profile_enabled().then(std::time::Instant::now);
+        let prof_encodes = profile_enabled().then(candle::Device::encode_count);
         // TODO: Validate node.input for each operator.
         match node.op_type.as_str() {
             "Add" => {
                 let input0 = get(&node.input[0])?;
                 let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_add(input1)?;
+                let output = match scalar_binary("Add", input0, input1)? {
+                    Some(out) => out,
+                    None => {
+                        let (a, b) = align_scalar(input0, input1)?;
+                        a.broadcast_add(&b)?
+                    }
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "Sub" => {
                 let input0 = get(&node.input[0])?;
                 let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_sub(input1)?;
+                let output = match scalar_binary("Sub", input0, input1)? {
+                    Some(out) => out,
+                    None => {
+                        let (a, b) = align_scalar(input0, input1)?;
+                        a.broadcast_sub(&b)?
+                    }
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "Mul" => {
                 let input0 = get(&node.input[0])?;
                 let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_mul(input1)?;
+                let output = match scalar_binary("Mul", input0, input1)? {
+                    Some(out) => out,
+                    None => {
+                        let (a, b) = align_scalar(input0, input1)?;
+                        a.broadcast_mul(&b)?
+                    }
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "Div" => {
                 let input0 = get(&node.input[0])?;
                 let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_div(input1)?;
+                let output = match scalar_binary("Div", input0, input1)? {
+                    Some(out) => out,
+                    None => {
+                        let (a, b) = align_scalar(input0, input1)?;
+                        a.broadcast_div(&b)?
+                    }
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "Pow" => {
@@ -1340,36 +1454,59 @@ fn simple_eval_impl(
                     .unwrap_or(1e-5) as f64;
                 let rank = xs.rank();
                 let axis = if axis < 0 { axis + rank as i64 } else { axis };
+                // Fast path (last axis, F32, no statistics outputs): centre the row, then the
+                // fused RMSNorm kernel. For centred x, mean(x^2) is the variance, so this is
+                // exactly LayerNorm, in about five dispatches instead of ~16.
+                let stats_needed = node.output.iter().skip(1).any(|n| !n.is_empty());
+                let fast_out: Option<Tensor> = if axis as usize + 1 == rank
+                    && xs.dtype() == DType::F32
+                    && !stats_needed
+                {
+                    let centred = xs.broadcast_sub(&xs.mean_keepdim(rank - 1)?)?.contiguous()?;
+                    let scale = scale.contiguous()?;
+                    let mut out = candle_nn::ops::rms_norm(&centred, &scale, eps as f32)?;
+                    if let Some(bias) = bias {
+                        out = out.broadcast_add(&bias.contiguous()?)?;
+                    }
+                    Some(out)
+                } else {
+                    None
+                };
+                if let Some(out) = fast_out {
+                    values.insert(node.output[0].clone(), out);
+                } else {
                 if axis < 0 || axis as usize >= rank {
                     bail!("LayerNormalization: axis {axis} out of range for rank {rank}")
                 }
-                let axis = axis as usize;
-                let dims = xs.dims().to_vec();
-                let lead: usize = dims[..axis].iter().product();
-                let norm: usize = dims[axis..].iter().product();
-                // Statistics are accumulated in f32 whatever the activation dtype.
-                let in_dtype = xs.dtype();
-                let flat = xs.to_dtype(DType::F32)?.reshape((lead, norm))?;
-                let mean = flat.mean_keepdim(1)?;
-                let centered = flat.broadcast_sub(&mean)?;
-                let var = centered.sqr()?.mean_keepdim(1)?;
-                let inv_std = (var + eps)?.sqrt()?.recip()?;
-                let normed = centered.broadcast_mul(&inv_std)?.reshape(dims.as_slice())?;
-                let mut out = normed.broadcast_mul(&scale.to_dtype(DType::F32)?)?;
-                if let Some(bias) = bias {
-                    out = out.broadcast_add(&bias.to_dtype(DType::F32)?)?;
-                }
-                values.insert(node.output[0].clone(), out.to_dtype(in_dtype)?);
-                let stat_shape: Vec<usize> = dims[..axis]
-                    .iter()
-                    .copied()
-                    .chain(std::iter::repeat(1).take(rank - axis))
-                    .collect();
-                if let Some(name) = node.output.get(1).filter(|n| !n.is_empty()) {
-                    values.insert(name.clone(), mean.reshape(stat_shape.as_slice())?);
-                }
-                if let Some(name) = node.output.get(2).filter(|n| !n.is_empty()) {
-                    values.insert(name.clone(), inv_std.reshape(stat_shape.as_slice())?);
+                    let axis = axis as usize;
+                    let dims = xs.dims().to_vec();
+                    let lead: usize = dims[..axis].iter().product();
+                    let norm: usize = dims[axis..].iter().product();
+                    // Statistics are accumulated in f32 whatever the activation dtype.
+                    let in_dtype = xs.dtype();
+                    let flat = xs.to_dtype(DType::F32)?.reshape((lead, norm))?;
+                    let mean = flat.mean_keepdim(1)?;
+                    let centered = flat.broadcast_sub(&mean)?;
+                    let var = centered.sqr()?.mean_keepdim(1)?;
+                    let inv_std = (var + eps)?.sqrt()?.recip()?;
+                    let normed = centered.broadcast_mul(&inv_std)?.reshape(dims.as_slice())?;
+                    let mut out = normed.broadcast_mul(&scale.to_dtype(DType::F32)?)?;
+                    if let Some(bias) = bias {
+                        out = out.broadcast_add(&bias.to_dtype(DType::F32)?)?;
+                    }
+                    values.insert(node.output[0].clone(), out.to_dtype(in_dtype)?);
+                    let stat_shape: Vec<usize> = dims[..axis]
+                        .iter()
+                        .copied()
+                        .chain(std::iter::repeat(1).take(rank - axis))
+                        .collect();
+                    if let Some(name) = node.output.get(1).filter(|n| !n.is_empty()) {
+                        values.insert(name.clone(), mean.reshape(stat_shape.as_slice())?);
+                    }
+                    if let Some(name) = node.output.get(2).filter(|n| !n.is_empty()) {
+                        values.insert(name.clone(), inv_std.reshape(stat_shape.as_slice())?);
+                    }
+
                 }
             }
             "Relu" => {
@@ -1516,12 +1653,26 @@ fn simple_eval_impl(
                 let pads = pads.to_vec1::<i64>()?;
                 let (pads_pre, pads_post) = pads.split_at(pads.len() / 2);
 
-                match mode {
+                // Zero-padding of a contiguous f32 tensor on the device: one dispatch.
+                let fast_pad = if mode == "constant"
+                    && node.input.len() <= 2
+                    && pads_pre.iter().chain(pads_post.iter()).all(|p| *p >= 0)
+                    let left: Vec<usize> = pads_pre.iter().map(|p| *p as usize).collect();
+                    let right: Vec<usize> = pads_post.iter().map(|p| *p as usize).collect();
+                    data.pad_constant_fused(&left, &right)?
+                } else {
+                    None
+                };
+                if let Some(padded) = fast_pad {
+                    values.insert(node.output[0].clone(), padded);
+                } else {
+                                match mode {
                     "constant" | "edge" => {
                         let fill = match (mode, constant_value) {
                             ("constant", Some(v)) => Some(v.to_dtype(data.dtype())?.reshape(())?),
                             _ => None,
                         };
+
                         let mut out = data.clone();
                         for i in 0..data.rank() {
                             let (pre, post) = (pads_pre[i], pads_post[i]);
@@ -1588,6 +1739,7 @@ fn simple_eval_impl(
                         "unsupported 'mode' value {mode:?} for Pad node {:?}",
                         node.name
                     ),
+                }
                 }
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#slice
@@ -2925,7 +3077,16 @@ fn simple_eval_impl(
         }
         if let Some(dev) = &accelerator {
             restore_inputs(values, restore);
-            place_outputs(node, values, dev)?;
+            place_outputs(node, values, dev, on_accelerator)?;
+        }
+        if prof_start.is_some() && profile_gpu_enabled() {
+            // Per-op GPU time: wait for this node's queued work before stopping the clock.
+            if let Some(dev) = &accelerator {
+                dev.sync_pending()?;
+            }
+        }
+        if let (Some(before), Some(_)) = (prof_encodes, prof_start) {
+            profile_record_encodes(&node.op_type, candle::Device::encode_count().saturating_sub(before));
         }
         if let Some(start) = prof_start {
             if node.op_type == "Conv" {

@@ -7,7 +7,7 @@ use vulkano::command_buffer::{
 use vulkano::memory::allocator::{AllocationCreateInfo, DeviceLayout, MemoryTypeFilter};
 use vulkano::sync::GpuFuture;
 
-pub use crate::vulkan_backend::device::{PipedId, VBuf, VulkanDevice};
+pub use crate::vulkan_backend::device::{ENCODE_TOTAL, PipedId, VBuf, VulkanDevice};
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
@@ -733,6 +733,9 @@ impl VulkanStorage {
     where
         T: BufferContents + Default + Clone,
     {
+        if std::env::var("CANDLE_VULKAN_PROFILE").is_ok() {
+            tracing::debug!("vulkan profile: host readback {} bytes", vram.size());
+        }
         // Serialize the whole readback (see `copy_to_host`): the shared
         // host-visible readback buffer must not be overwritten by a
         // concurrent readback between this copy and the host read.
@@ -13040,6 +13043,339 @@ impl VulkanStorage {
         }
         let out_l = Layout::contiguous(l.shape());
         out.to_dtype(&out_l, out_dtype)
+    }
+
+    /// Contiguous f32 view of `l` (single-block layouts only).
+    fn f32_contiguous(&self, l: &Layout) -> Result<Subbuffer<[f32]>> {
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset as u64, len as u64),
+            _ => return Err(Error::Vulkan("fused op: non-contiguous layout".to_string().into())),
+        };
+        match &self.buffer {
+            VulkanStorageBuffer::F32(b) => Ok(b.clone().slice(start..start + len)),
+            _ => Err(Error::Vulkan("fused op: expected an f32 buffer".to_string().into())),
+        }
+    }
+
+    /// Contiguous bf16 view of `l` (single-block layouts only).
+    fn bf16_contiguous(&self, l: &Layout) -> Result<Subbuffer<[half::bf16]>> {
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset as u64, len as u64),
+            _ => return Err(Error::Vulkan("fused op: non-contiguous layout".to_string().into())),
+        };
+        match &self.buffer {
+            VulkanStorageBuffer::BF16(b) => Ok(b.clone().slice(start..start + len)),
+            _ => Err(Error::Vulkan("fused op: expected a bf16 buffer".to_string().into())),
+        }
+    }
+
+    /// Depthwise conv1d (stride 1) of an f32 `(b, c, l_in)` input with `(c, k)` weights,
+    /// as one dispatch. `self` is the input; `w` is the weight storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise_conv1d_f32(
+        &self,
+        l: &Layout,
+        w: &VulkanStorage,
+        w_l: &Layout,
+        out_len: usize,
+        padding: usize,
+        dilation: usize,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::DepthwiseConv1dParams;
+        let dims = l.dims().to_vec();
+        let (b, c, l_in) = (dims[0], dims[1], dims[2]);
+        let k = w_l.dims()[2];
+        let total = b * c * out_len;
+        let out = VulkanStorage::new(&self.device, total, DType::F32)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let input = self.f32_contiguous(l)?;
+        let weight = w.f32_contiguous(w_l)?;
+        let params = DepthwiseConv1dParams {
+            total: total as u64,
+            c: c as u64,
+            l_in: l_in as u64,
+            l_out: out_len as u64,
+            k: k as u64,
+            dilation: dilation as u64,
+            padding: padding as u64,
+        };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_depthwise_conv1d_f32(cbb, &kernels, &input, &weight, &out_buf, &params)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// Zero-pads a contiguous f32 tensor of at most four dims, as one dispatch.
+    pub fn pad_constant_f32(&self, l: &Layout, out_dims: [usize; 4], in_dims: [usize; 4], left: [usize; 4]) -> Result<Self> {
+        use candle_vulkan_kernels::PadConstantParams;
+        let total: usize = out_dims.iter().product();
+        let out = VulkanStorage::new(&self.device, total, DType::F32)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let input = self.f32_contiguous(l)?;
+        let u = |a: [usize; 4]| a.map(|x| x as u64);
+        let params = PadConstantParams {
+            total: total as u64,
+            out_dims: u(out_dims),
+            in_dims: u(in_dims),
+            left: u(left),
+        };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_pad_constant_f32(cbb, &kernels, &input, &out_buf, &params)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// Single-query attention over bf16 `(heads, kv_len, head_dim)` K/V caches, one dispatch.
+    /// `self` is the query `(heads, head_dim)`; the result is `(heads, head_dim)` bf16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_attention_bf16(
+        &self,
+        q_l: &Layout,
+        k: &VulkanStorage,
+        k_l: &Layout,
+        v: &VulkanStorage,
+        v_l: &Layout,
+        heads: usize,
+        kv_len: usize,
+        head_dim: usize,
+        kv_stride: usize,
+        scale: f32,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::DecodeAttentionBf16Params;
+        let out = VulkanStorage::new(&self.device, heads * head_dim, DType::BF16)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::BF16(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let q = self.bf16_contiguous(q_l)?;
+        let kb = k.bf16_from(k_l)?;
+        let vb = v.bf16_from(v_l)?;
+        let params = DecodeAttentionBf16Params {
+            heads: heads as u64,
+            kv_len: kv_len as u64,
+            head_dim: head_dim as u64,
+            scale,
+            pad: 0.0,
+            kv_stride: kv_stride as u64,
+        };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_decode_attention_bf16(cbb, &kernels, &q, &kb, &vb, &out_buf, &params)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// bf16 RMSNorm over the last dim as one dispatch (no f32 round trip). `self` is `(rows, n)`.
+    pub fn rms_norm_bf16(&self, l: &Layout, alpha: &VulkanStorage, alpha_l: &Layout, eps: f64) -> Result<Self> {
+        use candle_vulkan_kernels::NormParams;
+        let dims = l.dims().to_vec();
+        let n = *dims.last().ok_or_else(|| Error::Vulkan("rms_norm_bf16: empty dims".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        let out = VulkanStorage::new(&self.device, n_rows * n, DType::BF16)?;
+        if n_rows == 0 || n == 0 {
+            return Ok(out);
+        }
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::BF16(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let src = self.bf16_contiguous(l)?;
+        let alpha_buf = alpha.bf16_contiguous(alpha_l)?;
+        let params = NormParams { n_rows: n_rows as u64, n: n as u64, eps };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_rms_norm_bf16(cbb, &kernels, &src, &alpha_buf, &out_buf, &params, n_rows)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// Residual add fused with RMSNorm: `res = self + h` (bf16, rounded) and `RMSNorm(res) * alpha`.
+    /// Returns `(res, norm)` storages of `n_rows * n` elements each.
+    pub fn add_rms_norm_bf16(
+        &self,
+        l: &Layout,
+        h: &VulkanStorage,
+        h_l: &Layout,
+        alpha: &VulkanStorage,
+        alpha_l: &Layout,
+        eps: f64,
+    ) -> Result<(Self, Self)> {
+        use candle_vulkan_kernels::NormParams;
+        let dims = l.dims().to_vec();
+        let n = *dims.last().ok_or_else(|| Error::Vulkan("add_rms_norm_bf16: empty dims".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        let res = VulkanStorage::new(&self.device, n_rows * n, DType::BF16)?;
+        let out = VulkanStorage::new(&self.device, n_rows * n, DType::BF16)?;
+        if n_rows == 0 || n == 0 {
+            return Ok((res, out));
+        }
+        let (res_buf, out_buf) = match (&res.buffer, &out.buffer) {
+            (VulkanStorageBuffer::BF16(r), VulkanStorageBuffer::BF16(o)) => (r.clone(), o.clone()),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let a = self.bf16_contiguous(l)?;
+        let b = h.bf16_contiguous(h_l)?;
+        let alpha_buf = alpha.bf16_contiguous(alpha_l)?;
+        let params = NormParams { n_rows: n_rows as u64, n: n as u64, eps };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_add_rms_norm_bf16(cbb, &kernels, &a, &b, &alpha_buf, &res_buf, &out_buf, &params, n_rows)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok((res, out))
+    }
+
+    /// Single-token rotary embedding of q and k, plus the KV append: `self` is the packed bf16
+    /// `[q | k | v]` row. Writes the rotated k and raw v into row `row` of the bf16 caches
+    /// `dst_k`/`dst_v` `(heads, max_len, head_dim)` in place and returns the rotated q `(heads, head_dim)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_kv_append_bf16(
+        &self,
+        l: &Layout,
+        cos: &VulkanStorage,
+        cos_l: &Layout,
+        sin: &VulkanStorage,
+        sin_l: &Layout,
+        dst_k: &VulkanStorage,
+        dst_k_l: &Layout,
+        dst_v: &VulkanStorage,
+        dst_v_l: &Layout,
+        heads: usize,
+        head_dim: usize,
+        pos: usize,
+        max_len: usize,
+        row: usize,
+        rotate: bool,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::RopeKvAppendBf16Params;
+        let out = VulkanStorage::new(&self.device, heads * head_dim, DType::BF16)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::BF16(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let qkv = self.bf16_contiguous(l)?;
+        let cb = cos.bf16_contiguous(cos_l)?;
+        let sb = sin.bf16_contiguous(sin_l)?;
+        let dk = dst_k.bf16_from(dst_k_l)?;
+        let dv = dst_v.bf16_from(dst_v_l)?;
+        let params = RopeKvAppendBf16Params {
+            heads: heads as u64,
+            head_dim: head_dim as u64,
+            pos: pos as u64,
+            row: row as u64,
+            stride: (max_len * head_dim) as u64,
+            rotate: u64::from(rotate),
+        };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_rope_kv_append_bf16(cbb, &kernels, &qkv, &cb, &sb, &out_buf, &dk, &dv, &params)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// One-row gated activation + GEMV: `out = (silu(self[:h]) * self[h:]) @ W^T` with `W` `(n, h)`.
+    pub fn gated_gemv_bf16(&self, l: &Layout, w: &VulkanStorage, w_l: &Layout, n: usize, h: usize) -> Result<Self> {
+        use candle_vulkan_kernels::GatedGemvParams;
+        let out = VulkanStorage::new(&self.device, n, DType::BF16)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::BF16(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let y = self.bf16_contiguous(l)?;
+        let wb = w.bf16_contiguous(w_l)?;
+        let params = GatedGemvParams { n: n as u64, k: h as u64 };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_gated_gemv_bf16(cbb, &kernels, &y, &wb, &out_buf, &params).map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// Buffer from the layout's start offset to the end of the storage (for strided views).
+    fn bf16_from(&self, l: &Layout) -> Result<Subbuffer<[half::bf16]>> {
+        let start = l.start_offset() as u64;
+        match &self.buffer {
+            VulkanStorageBuffer::BF16(b) => Ok(b.clone().slice(start..b.len())),
+            _ => Err(Error::Vulkan("fused op: expected a bf16 buffer".to_string().into())),
+        }
+    }
+
+    /// Appends one token row of bf16 K/V `(heads, head_dim)` (this storage and `v`) into row `row`
+    /// of the preallocated bf16 caches `dst_k`/`dst_v` `(heads, max_len, head_dim)`, in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_bf16(
+        &self,
+        l: &Layout,
+        v: &VulkanStorage,
+        v_l: &Layout,
+        dst_k: &VulkanStorage,
+        dst_k_l: &Layout,
+        dst_v: &VulkanStorage,
+        dst_v_l: &Layout,
+        heads: usize,
+        head_dim: usize,
+        max_len: usize,
+        row: usize,
+    ) -> Result<()> {
+        use candle_vulkan_kernels::KvAppendBf16Params;
+        let src_k = self.bf16_contiguous(l)?;
+        let src_v = v.bf16_contiguous(v_l)?;
+        let dk = dst_k.bf16_from(dst_k_l)?;
+        let dv = dst_v.bf16_from(dst_v_l)?;
+        let params = KvAppendBf16Params {
+            heads: heads as u64,
+            head_dim: head_dim as u64,
+            row: row as u64,
+            stride: (max_len * head_dim) as u64,
+        };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_kv_append_bf16(cbb, &kernels, &src_k, &src_v, &dk, &dv, &params)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(())
+    }
+
+    /// `silu(y[:, :h]) * y[:, h:]` for a contiguous bf16 `y` of `rows * 2h` elements, as one
+    /// dispatch. The output has `rows * h` elements.
+    pub fn silu_gate_bf16(&self, l: &Layout, h: usize) -> Result<Self> {
+        use candle_vulkan_kernels::SiluMulParams;
+        // rows * 2h input elements -> rows * h output elements.
+        let n = l.shape().elem_count() / 2;
+        let out = VulkanStorage::new(&self.device, n, DType::BF16)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::BF16(buf) => buf.clone(),
+            _ => return Err(Error::Vulkan("unexpected state on the Vulkan backend".to_string().into())),
+        };
+        let y = self.bf16_contiguous(l)?;
+        let params = SiluMulParams { n: n as u64, h: h as u64 };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_silu_mul_bf16(cbb, &kernels, &y, &out_buf, &params).map_err(|e| e.to_string())
+        })?;
+        Ok(out)
     }
 
     /// Fused add + RMSNorm over the last dim. `self` is the residual `x`
