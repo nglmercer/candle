@@ -3105,7 +3105,6 @@ mod tests {
     /// Block-quantized weights: dequantize, GEMV, GEMM and embedding gather
     /// on the device match candle's CPU reference for every block format.
     #[test]
-    #[ignore]
     fn vulkan_quantized_parity() -> crate::Result<()> {
         use crate::quantized::{GgmlDType, QMatMul, QTensor};
         let Some(dev) = device() else { return Ok(()) };
@@ -3222,7 +3221,6 @@ mod tests {
     /// Repeated prefill GEMMs must not retain one f32 weight matrix per
     /// dispatch. Alternate weights and grow scratch while old work is queued.
     #[test]
-    #[ignore]
     fn vulkan_quantized_gemm_reuses_bounded_scratch() -> crate::Result<()> {
         use crate::quantized::{QMatMul, QStorage, QTensor};
         use crate::Module;
@@ -3348,7 +3346,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn vulkan_quantized_gemm_scratch_is_shared_safely_between_threads() -> crate::Result<()> {
         use crate::quantized::{QMatMul, QStorage, QTensor};
         use crate::Module;
@@ -3399,7 +3396,6 @@ mod tests {
 
     /// Importance-weighted quantization on the device yields the CPU's blocks.
     #[test]
-    #[ignore]
     fn vulkan_imatrix_quantize() -> crate::Result<()> {
         let Some(dev) = device() else { return Ok(()) };
         let cpu = Device::Cpu;
@@ -3527,7 +3523,7 @@ mod tests {
     /// block format, with `N` off the Mali kernel's 16-column tiles and
     /// every `M` up to the GEMV limit (partial 4-row slices included).
     #[test]
-    #[ignore]
+    #[ignore = "diagnostic comparison of optional quantized GEMV variants"]
     fn vulkan_qgemv_kernels_match_cpu() -> crate::Result<()> {
         use crate::backend::{BackendDevice, BackendStorage};
         use crate::quantized::{GgmlDType, QTensor};
@@ -3631,7 +3627,6 @@ mod tests {
     /// the fused GEMV (m <= 16) and the dequantize + GEMM branch (m > 16)
     /// and matches the CPU on both.
     #[test]
-    #[ignore]
     fn vulkan_quantized_matmul_small_k() -> crate::Result<()> {
         use crate::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
         use crate::Module;

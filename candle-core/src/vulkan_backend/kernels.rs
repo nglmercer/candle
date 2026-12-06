@@ -2788,7 +2788,7 @@ mod barrier_tests {
     /// The int8 GEMV compiles through naga's WGSL front end; with `hw_dot`
     /// its dot products are `OpSDot` (opcode 4450), without it none are.
     #[test]
-    #[ignore]
+    #[ignore = "textual diagnostic for optional int8 dot-product codegen"]
     fn wgsl_int8_gemv_emits_sdot_only_with_hw_dot() {
         let count = |hw: bool| {
             let words = super::wgsl_to_spirv(&super::super::wgsl::k_qgemv_mali_i8(hw)).unwrap();
