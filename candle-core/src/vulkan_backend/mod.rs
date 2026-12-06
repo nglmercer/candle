@@ -1751,7 +1751,7 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
-        if native() && dst.dtype == self.dtype {
+        if native() && dst.dtype == self.dtype && self.device.same_device(&dst.device) {
             let n = src_l.shape().elem_count();
             match kernels::run_copy_strided(
                 &self.device,
@@ -1786,7 +1786,7 @@ impl BackendStorage for VulkanStorage {
         src_o: usize,
         dst_o: usize,
     ) -> Result<()> {
-        if native() && dst.dtype == self.dtype {
+        if native() && dst.dtype == self.dtype && self.device.same_device(&dst.device) {
             match kernels::run_copy2d(
                 &self.device,
                 self.elem_size(),
