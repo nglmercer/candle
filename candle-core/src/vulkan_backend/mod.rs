@@ -1822,6 +1822,9 @@ impl BackendStorage for VulkanStorage {
 impl VulkanStorage {
     fn reduce_native(&self, op: ReduceOp, layout: &Layout, s: &[usize]) -> Result<Option<Self>> {
         let dims = layout.dims();
+        if layout.shape().elem_count() == 0 && op != ReduceOp::Sum {
+            return Ok(None);
+        }
         let rank = dims.len();
         let code = match op {
             ReduceOp::Sum => kernels::RED_SUM,
