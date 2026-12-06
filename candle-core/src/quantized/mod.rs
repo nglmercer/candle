@@ -1450,21 +1450,25 @@ impl crate::CustomOp1 for QTensor {
     ) -> Result<(crate::VulkanStorage, Shape)> {
         use crate::backend::{BackendDevice, BackendStorage};
         let self_storage = match &self.storage {
-            QStorage::Vulkan(vk) => vk,
-            _ => unreachable!("Cannot call vulkan matmul on non vulkan QTensor"),
+            QStorage::Vulkan(vk) if vk.device().same_device(storage.device()) => Some(vk),
+            _ => None,
         };
-        if vulkan_native() {
-            match self_storage.fwd(&self.shape, storage, layout) {
-                Ok(out) => return Ok(out),
-                Err(e) => vulkan_note_fallback("qmatmul", Some(&e)),
+        if let Some(self_storage) = self_storage {
+            if vulkan_native() {
+                match self_storage.fwd(&self.shape, storage, layout) {
+                    Ok(out) => return Ok(out),
+                    Err(e) => vulkan_note_fallback("qmatmul", Some(&e)),
+                }
+            } else {
+                vulkan_note_fallback("qmatmul", None);
             }
         } else {
-            vulkan_note_fallback("qmatmul", None);
+            vulkan_note_fallback("qmatmul device mismatch", None);
         }
         let cpu_q = self.cpu_copy()?;
         let cpu_in = storage.to_cpu_storage()?;
         let (out, shape) = crate::CustomOp1::cpu_fwd(&cpu_q, &cpu_in, layout)?;
-        Ok((self_storage.device().storage_from_cpu_storage(&out)?, shape))
+        Ok((storage.device().storage_from_cpu_storage(&out)?, shape))
     }
 }
 
