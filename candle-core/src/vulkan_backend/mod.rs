@@ -1216,52 +1216,6 @@ fn scalar_bits(s: crate::scalar::Scalar) -> Option<u64> {
     })
 }
 
-/// Return the constant flattened batch stride for a batched matrix layout.
-/// `0` means that every batch reuses the same matrix. Non-uniform batch
-/// layouts return `None` so callers can fall back instead of indexing the
-/// wrong matrix.
-fn uniform_batch_stride(dims: &[usize], strides: &[usize], matrix_elems: usize) -> Option<usize> {
-    let effective = dims
-        .iter()
-        .zip(strides.iter())
-        .filter(|(&d, _)| d != 1)
-        .map(|(&d, &s)| (d, s))
-        .collect::<Vec<_>>();
-    if effective.is_empty() || effective.iter().all(|(_, s)| *s == 0) {
-        return Some(0);
-    }
-    if effective.iter().any(|(_, s)| *s == 0) {
-        return None;
-    }
-    let inner = effective[effective.len() - 1].1;
-    if inner != matrix_elems {
-        return None;
-    }
-    for w in effective.windows(2) {
-        let (_, stride) = w[0];
-        let (next_dim, next_stride) = w[1];
-        if stride != next_dim * next_stride {
-            return None;
-        }
-    }
-    Some(inner)
-}
-
-fn rhs_batch_stride(rhs_l: &Layout, matrix_elems: usize) -> Option<usize> {
-    let rd = rhs_l.dims().len();
-    if rd < 2 {
-        return None;
-    }
-    if rd == 2 {
-        return Some(0);
-    }
-    uniform_batch_stride(
-        &rhs_l.dims()[..rd - 2],
-        &rhs_l.stride()[..rd - 2],
-        matrix_elems,
-    )
-}
-
 impl BackendStorage for VulkanStorage {
     type Device = VulkanDevice;
 
@@ -1313,8 +1267,6 @@ impl BackendStorage for VulkanStorage {
             DType::I16 => CpuStorage::I16(transmute_bytes(&raw, self.numel)),
             DType::I32 => CpuStorage::I32(transmute_bytes(&raw, self.numel)),
             DType::I64 => CpuStorage::I64(transmute_bytes(&raw, self.numel)),
-            DType::BF16 => CpuStorage::BF16(transmute_bytes(&raw, self.numel)),
-            DType::F16 => CpuStorage::F16(transmute_bytes(&raw, self.numel)),
             DType::F32 => CpuStorage::F32(transmute_bytes(&raw, self.numel)),
             DType::F64 => CpuStorage::F64(transmute_bytes(&raw, self.numel)),
             DType::F16 => CpuStorage::F16(
@@ -1329,6 +1281,7 @@ impl BackendStorage for VulkanStorage {
                     .map(half::bf16::from_bits)
                     .collect(),
             ),
+            DType::F8E4M3 => CpuStorage::F8E4M3(transmute_bytes(&raw, self.numel)),
             other => {
                 return Err(Error::Msg(format!(
                     "vulkan to_cpu_storage: dtype {other:?} not supported"
@@ -2246,6 +2199,7 @@ impl BackendDevice for VulkanDevice {
             CpuStorage::F64(v) => VulkanStorage::from_slice(v, self),
             CpuStorage::F16(v) => VulkanStorage::from_slice(v, self),
             CpuStorage::BF16(v) => VulkanStorage::from_slice(v, self),
+            CpuStorage::F8E4M3(v) => VulkanStorage::from_slice(v, self),
             other => Err(Error::Msg(format!(
                 "vulkan storage_from_cpu_storage: dtype {:?} not supported",
                 other.dtype()
